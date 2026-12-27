@@ -1,6 +1,6 @@
 # @magpie-community/opencode-workbuddy-auth
 
-> **DSH Stability Edition (`0.2.91-dsh.5`)** — Maintained fork stitching stability modules from [`dingminhua/dsh-connect-workbuddy`](https://github.com/dingminhua/dsh-connect-workbuddy) (MIT) into [`magpie-community/plugins` (`packages/workbuddy`)](https://github.com/magpie-community/plugins/tree/main/packages/workbuddy) (MIT). Adds strictly isolated per-build (`workbuddy` vs `workbuddy-ai`) local Turing Shield SDK `X-Device-Token` on all first-party requests (aligned with official `109144`/`domestic` and `400111`/`overseas`/`turingfraud.net` configs and `main/device-token.js`), `/auth/state` device report headers, WorkBuddy 5.6+/5.12.x/5.13.0+ encrypted desktop auth decryption with per-variant key caching, and strict desktop read-only isolation. See [DSH Stability Edition](#dsh-stability-edition-0291-dsh5) below.
+> **v1.0.0** — Maintained enhanced fork based on [`magpie-community/plugins` (`packages/workbuddy` `0.2.91`)](https://github.com/magpie-community/plugins/tree/main/packages/workbuddy) (MIT), with Turing Shield SDK & at-rest decryption modules adapted from [`dingminhua/dsh-connect-workbuddy`](https://github.com/dingminhua/dsh-connect-workbuddy) (MIT). Adds strictly isolated per-build (`workbuddy` vs `workbuddy-ai`) local Turing Shield SDK `X-Device-Token` on all first-party requests (aligned with official `109144`/`domestic` and `400111`/`overseas`/`turingfraud.net` configs and `main/device-token.js`), `/auth/state` device report headers, WorkBuddy 5.6+/5.12.x/5.13.x encrypted desktop auth decryption with per-variant key caching, and strict desktop read-only isolation. See [Enhanced Features](#enhanced-features-v100) below.
 
 Signs in to the plans of WorkBuddy, Tencent's desktop agent from CodeBuddy.
 It has one provider for each of WorkBuddy's two builds:
@@ -958,9 +958,9 @@ gives it no recheck, and a manual refresh reads the kept one (tracked in
 
 ---
 
-## DSH Stability Edition (`0.2.91-dsh.5`)
+## Enhanced Features (`v1.0.0`)
 
-This build stitches key stability modules from [`dingminhua/dsh-connect-workbuddy`](https://github.com/dingminhua/dsh-connect-workbuddy) (MIT) into `@magpie-community/opencode-workbuddy-auth`, with **strict separation** between **WorkBuddy (国内版 `workbuddy`)** and **WorkBuddy AI (国际版 `workbuddy-ai`)**:
+Based on upstream `@magpie-community/opencode-workbuddy-auth` `0.2.91` (MIT), with stability modules adapted from [`dingminhua/dsh-connect-workbuddy`](https://github.com/dingminhua/dsh-connect-workbuddy) (MIT) and full WorkBuddy 5.13.x alignment, with **strict separation** between **WorkBuddy (国内版 `workbuddy`)** and **WorkBuddy AI (国际版 `workbuddy-ai`)**:
 
 1. **Real `X-Device-Token` via Local Turing Shield SDK (`dsh-turing-sdk.mjs` + `native/turing-sdk/worker.cjs`)**
    - Discovers each build's desktop app **strictly separately** (`WorkBuddy.exe`/`WorkBuddy-app.exe`/`WorkBuddy.app` for `workbuddy`; `WorkBuddyAI.exe`/`WorkBuddyAI-app.exe`/`WorkBuddy AI.app` for `workbuddy-ai`), and verifies `build/Release/turing-sdk-variant.json` (`domestic` vs `overseas`). `workbuddy-ai` never borrows the China build's desktop executable or Turing SDK.
