@@ -73,6 +73,44 @@ function turingSdkFor(site) {
   }
   return sdk
 }
+const siteMagpie = new Map()
+function isDeviceSdkEnabledFor(site) {
+  const envVal = isDeviceSdkEnvEnabled(process.env, siteVariant(site))
+  if (envVal !== undefined) return envVal
+  const m = site?.id ? siteMagpie.get(site.id) : undefined
+  return m?.option?.(site.id, DEVICE_SDK) !== false
+}
+function hasHeaderKey(headers, lowerName) {
+  if (!headers || typeof headers !== "object") return false
+  if (typeof headers.has === "function") return headers.has(lowerName)
+  for (const k of Object.keys(headers)) {
+    if (k.toLowerCase() === lowerName) return true
+  }
+  return false
+}
+async function deviceTokenHeaders(site, explicitToken) {
+  if (typeof explicitToken === "string" && explicitToken.trim()) {
+    return { "X-Device-Token": explicitToken.trim() }
+  }
+  if (!isDeviceSdkEnabledFor(site)) return {}
+  try {
+    const token = await turingSdkFor(site).tokens.current()
+    return token ? { "X-Device-Token": token } : {}
+  } catch {
+    return {}
+  }
+}
+function deviceReportHeaders(path) {
+  if (!/\/auth\/state(?:$|\?)/u.test(String(path ?? ""))) return {}
+  const id = machineOf()
+  const rawName = String(hostname() ?? "").trim()
+  const name = rawName ? encodeURIComponent(Array.from(rawName).slice(0, 64).join("")) : ""
+  return {
+    "X-Device-Id": id,
+    "X-Channel-Device-Id": id,
+    ...(name ? { "X-Device-Name": name } : {}),
+  }
+}
 function setTuringSdk(sdk, site) {
   if (site !== undefined) {
     const variant = siteVariant(site)
@@ -479,12 +517,15 @@ class WBError extends Error {
 // call makes a request of WorkBuddy's plugin API, which answers
 // {code, msg, data}; a code but 0 is an error.
 async function call(site, method, path, headers = {}, body, signal = AbortSignal.timeout(30000)) {
+  const devHeaders = hasHeaderKey(headers, "x-device-token") ? {} : await deviceTokenHeaders(site)
+  const extra = { ...deviceReportHeaders(path), ...devHeaders }
   const res = await fetch(site.endpoint + path, {
     method,
     headers: {
       "Content-Type": "application/json",
       Accept: "application/json",
       "User-Agent": "WorkBuddy/" + appOf(site),
+      ...extra,
       ...headers,
     },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -3161,6 +3202,7 @@ function reportEvents(site, a, t, f, start, end) {
 // sendReports posts each body to /v2/report in turn, with the headers the
 // client sends there; failures are dropped.
 async function sendReports(site, a, bodies) {
+  const devHeaders = await deviceTokenHeaders(site)
   for (const body of bodies) {
     try {
       const res = await fetch(endpointOf(site, a) + "/v2/report", {
@@ -3168,7 +3210,7 @@ async function sendReports(site, a, bodies) {
         headers: {
           Accept: "application/json, text/plain, */*", "Content-Type": "application/json", "User-Agent": cliAgent(site),
           "X-Request-ID": hex(), "X-Product": "SaaS", Authorization: "Bearer " + a.access, "X-User-Id": a.uid ?? "",
-          "X-Domain": domainOf(site, a), "X-Requested-With": "XMLHttpRequest", ...enterpriseHeaders(a),
+          "X-Domain": domainOf(site, a), "X-Requested-With": "XMLHttpRequest", ...enterpriseHeaders(a), ...devHeaders,
         },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(15000),
@@ -4737,14 +4779,15 @@ const statusText = (n) => STATUS_TEXT[n] || `HTTP ${n}`
 // meterAsked is the billing API's reply to path, asked with a's sign-in.
 // The check-in's calls carry the desktop's check-in user agent, and its
 // credit reads the language it asks them in, where the site has them.
-function meterAsked(site, a, path, body = {}, signal = AbortSignal.timeout(20000), extraHeaders = {}) {
+async function meterAsked(site, a, path, body = {}, signal = AbortSignal.timeout(20000), extraHeaders = {}) {
   const agent = (CHECKIN_PATHS.has(path) && checkinAgent(site)) || "WorkBuddy/" + appOf(site)
   const lang = RESOURCE_PATHS.has(path) && site.billingLanguage ? { "Accept-Language": site.billingLanguage } : {}
+  const devHeaders = hasHeaderKey(extraHeaders, "x-device-token") ? {} : await deviceTokenHeaders(site)
   return fetch(endpointOf(site, a) + path, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json", "User-Agent": agent,
       Authorization: "Bearer " + a.access, "X-User-Id": a.uid ?? "", "X-Domain": domainOf(site, a), "X-Product": "SaaS",
-      "X-IDE-Type": "WorkBuddy", ...lang, ...enterpriseHeaders(a), ...extraHeaders },
+      "X-IDE-Type": "WorkBuddy", ...lang, ...enterpriseHeaders(a), ...devHeaders, ...extraHeaders },
     body: JSON.stringify(body),
     signal,
   })
@@ -7103,11 +7146,13 @@ function namesEffort(chat) {
 }
 
 async function liveModels(site, a) {
+  const devHeaders = await deviceTokenHeaders(site)
   const headers = new Headers()
   sign(site, a, headers)
   headers.set("User-Agent", cliAgent(site))
   headers.set("X-Requested-With", "XMLHttpRequest")
   headers.set("Accept", "application/json")
+  if (devHeaders["X-Device-Token"]) headers.set("X-Device-Token", devHeaders["X-Device-Token"])
   const res = await fetch(endpointOf(site, a) + "/v3/config", { headers, signal: AbortSignal.timeout(15000) })
   const env = await res.json().catch(() => ({}))
   if (!res.ok) throw new Error(`${site.name}'s config: HTTP ${res.status}`)
@@ -7171,6 +7216,7 @@ async function liveModels(site, a) {
       const headers = new Headers()
       sign(site, a, headers)
       headers.set("Accept", "application/json")
+      if (devHeaders["X-Device-Token"]) headers.set("X-Device-Token", devHeaders["X-Device-Token"])
       const url = `${endpointOf(site, a)}/console/enterprises/${encodeURIComponent(a.enterpriseId.trim())}/config/models`
       const res = await fetch(url, { headers, signal: AbortSignal.timeout(5000) })
       const env = await res.json().catch(() => ({}))
@@ -7719,6 +7765,8 @@ function makePlugin(site) {
   // each is the run's and the next's: kept in STATE_FILE (keep), as digests
   // for the system prompts (digestOf)
   return async ({ client, magpie }) => {
+  if (magpie) siteMagpie.set(site.id, magpie)
+  else siteMagpie.delete(site.id)
   // each account's list as last read, for FREE_ONLY: {at, list}
   const lists = new Map()
   const listKey = (a) => `${a.uid ?? ""}|${a.enterpriseId ?? ""}|${a.source === "key" ? a.key : ""}`
@@ -7820,11 +7868,7 @@ function makePlugin(site) {
   // on by default: magpie hands over the user's value, else the default;
   // OpenCode, with no magpie, has it on
   const dshOff = () => magpie?.option?.(site.id, HIDE_DSH) !== false
-  const deviceSdkOn = () => {
-    const envVal = isDeviceSdkEnvEnabled(process.env, siteVariant(site))
-    if (envVal !== undefined) return envVal
-    return magpie?.option?.(site.id, DEVICE_SDK) !== false
-  }
+  const deviceSdkOn = () => isDeviceSdkEnabledFor(site)
   const requireDeviceTokenOn = () => {
     const envVal = isRequireDeviceTokenEnv(process.env, site)
     if (envVal !== undefined) return envVal
@@ -7870,7 +7914,13 @@ function makePlugin(site) {
     const mark = (r) => (ours.add(r), r)
     const ask = async (path, headers, b) => {
       try {
-        return await fetch(endpointOf(site, a) + path, { method: "POST", headers, body: b, signal: init?.signal })
+        const devHeaders = await deviceTokenHeaders(site)
+        let reqHeaders = headers
+        if (devHeaders["X-Device-Token"]) {
+          reqHeaders = new Headers(headers)
+          reqHeaders.set("X-Device-Token", devHeaders["X-Device-Token"])
+        }
+        return await fetch(endpointOf(site, a) + path, { method: "POST", headers: reqHeaders, body: b, signal: init?.signal })
       } catch (e) {
         if (init?.signal?.aborted) throw e
         return mark(speechFailure(502, `${site.name} didn't answer the ${what} request: ${e?.message ?? e}`, "api_error"))
@@ -8065,14 +8115,14 @@ function makePlugin(site) {
         {
           key: DEVICE_SDK,
           label: "Send real X-Device-Token (Turing SDK)",
-          description: `Uses the locally installed ${site.name} desktop Turing Shield SDK in an isolated worker process to attach a real X-Device-Token header on chat and check-in requests. Strictly isolated per build; silently omitted if ${site.name} desktop is not installed. Overridden by ${site.ai ? "WORKBUDDY_AI_DEVICE_SDK_ENABLED" : "WORKBUDDY_DEVICE_SDK_ENABLED"}.`,
+          description: `Uses the locally installed ${site.name} desktop Turing Shield SDK in an isolated worker process to attach a real X-Device-Token header on all first-party requests (chat, usage, token refresh, login, check-in, models, reports, speech). Strictly isolated per build; silently omitted if ${site.name} desktop is not installed. Overridden by ${site.ai ? "WORKBUDDY_AI_DEVICE_SDK_ENABLED" : "WORKBUDDY_DEVICE_SDK_ENABLED"}.`,
           default: true,
           labels: { zh: "发送真实设备令牌 (Turing SDK)", "zh-TW": "傳送真實裝置權杖 (Turing SDK)", ja: "実デバイストークンを送信 (Turing SDK)", de: "Echtes X-Device-Token senden (Turing SDK)" },
           descriptions: {
-            zh: `调用本机已安装的 ${site.name} 桌面端 Turing Shield SDK（隔离独立子进程，国内版/国际版严格分离），在对话和签到请求中附带真实 X-Device-Token 请求头，降低风控掉线率。未安装 ${site.name} 桌面端时静默跳过。可用 ${site.ai ? "WORKBUDDY_AI_DEVICE_SDK_ENABLED" : "WORKBUDDY_DEVICE_SDK_ENABLED"} 覆盖。`,
-            "zh-TW": `呼叫本機已安裝的 ${site.name} 桌面端 Turing Shield SDK（隔離子程序，國內版/國際版嚴格分離），在對話和簽到請求中附帶真實 X-Device-Token 標頭。未安裝 ${site.name} 桌面端時靜默跳過。可用 ${site.ai ? "WORKBUDDY_AI_DEVICE_SDK_ENABLED" : "WORKBUDDY_DEVICE_SDK_ENABLED"} 覆蓋。`,
-            ja: `ローカルの ${site.name} デスクトップ版 Turing Shield SDK を分離ワーカーで呼び出し、チャットとチェックインに本物の X-Device-Token を付与します。未インストール時は自動スキップ。`,
-            de: `Verwendet das lokal installierte ${site.name} Desktop Turing Shield SDK in einem isolierten Worker, um ein echtes X-Device-Token bei Chat- und Check-in-Anfragen zu senden.`,
+            zh: `调用本机已安装的 ${site.name} 桌面端 Turing Shield SDK（隔离独立子进程，国内版/国际版严格分离），在全部一方请求（对话、查额度、刷新登录、登录态、签到、模型列表、上报、语音）中附带真实 X-Device-Token 请求头，对齐官方 5.13.x 行为降低风控掉线率。未安装 ${site.name} 桌面端时静默跳过。可用 ${site.ai ? "WORKBUDDY_AI_DEVICE_SDK_ENABLED" : "WORKBUDDY_DEVICE_SDK_ENABLED"} 覆盖。`,
+            "zh-TW": `呼叫本機已安裝的 ${site.name} 桌面端 Turing Shield SDK（隔離子程序，國內版/國際版嚴格分離），在全部一方請求（對話、查額度、重新整理登入、登入態、簽到、模型列表、上報、語音）中附帶真實 X-Device-Token 標頭。未安裝 ${site.name} 桌面端時靜默跳過。可用 ${site.ai ? "WORKBUDDY_AI_DEVICE_SDK_ENABLED" : "WORKBUDDY_DEVICE_SDK_ENABLED"} 覆蓋。`,
+            ja: `ローカルの ${site.name} デスクトップ版 Turing Shield SDK を分離ワーカーで呼び出し、すべてのファーストパーティリクエスト（チャット、利用量、更新、チェックイン、モデル、レポート、音声）に本物の X-Device-Token を付与します。未インストール時は自動スキップ。`,
+            de: `Verwendet das lokal installierte ${site.name} Desktop Turing Shield SDK in einem isolierten Worker, um ein echtes X-Device-Token bei allen First-Party-Anfragen zu senden.`,
           },
         },
         {
@@ -8826,4 +8876,4 @@ export const WorkBuddyAuthPlugin = makePlugin(SITES.workbuddy)
 export const WorkBuddyAIAuthPlugin = makePlugin(SITES["workbuddy-ai"])
 
 // for tests
-export const _internal = { DEVICE_SDK, REQUIRE_DEVICE_TOKEN, DESKTOP_READONLY, siteVariant, turingSdkFor, setTuringSdk, getTuringSdk: (site = "cn") => turingSdkFor(site), desktopFiles, readDesktop, clearDesktopSecretCache, answeredAt, refusedAt, refusedAnew, agedTurns, checkinRefused, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, invalidAt, invalidKey, keepInvalid, dropInvalid, tokenDigest, readState, stateFile, installedClient, clientVersionOf, CLIENT_VERSIONS, APP_BUNDLE, APP_BUNDLE_AI, appOf, cliOf, buildOf, checkinAgent, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, normalizeParts, FILE_TEXT_MAX, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, LISTS_KEPT, CHAT_SETTLES, repriced, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, unechoed, echoText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, refusedSignIn, signInGone, signInUnsure, unsure, failed, UNSURE_MOST, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, KIMI_WINDOW_AI, AI_WINDOWS }
+export const _internal = { DEVICE_SDK, REQUIRE_DEVICE_TOKEN, DESKTOP_READONLY, siteVariant, turingSdkFor, setTuringSdk, getTuringSdk: (site = "cn") => turingSdkFor(site), call, meterAsked, sendReports, deviceTokenHeaders, deviceReportHeaders, desktopFiles, readDesktop, clearDesktopSecretCache, answeredAt, refusedAt, refusedAnew, agedTurns, checkinRefused, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, invalidAt, invalidKey, keepInvalid, dropInvalid, tokenDigest, readState, stateFile, installedClient, clientVersionOf, CLIENT_VERSIONS, APP_BUNDLE, APP_BUNDLE_AI, appOf, cliOf, buildOf, checkinAgent, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, normalizeParts, FILE_TEXT_MAX, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, LISTS_KEPT, CHAT_SETTLES, repriced, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, unechoed, echoText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, refusedSignIn, signInGone, signInUnsure, unsure, failed, UNSURE_MOST, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, KIMI_WINDOW_AI, AI_WINDOWS }

@@ -1,6 +1,6 @@
 # @magpie-community/opencode-workbuddy-auth
 
-> **DSH Stability Edition (`0.2.91-dsh.4`)** — Maintained fork stitching stability modules from [`dingminhua/dsh-connect-workbuddy`](https://github.com/dingminhua/dsh-connect-workbuddy) (MIT) into [`magpie-community/plugins` (`packages/workbuddy`)](https://github.com/magpie-community/plugins/tree/main/packages/workbuddy) (MIT). Adds strictly isolated per-build (`workbuddy` vs `workbuddy-ai`) local Turing Shield SDK `X-Device-Token` (chat & check-in, aligned with official `109144`/`domestic` and `400111`/`overseas`/`turingfraud.net` configs), WorkBuddy 5.6+/5.12.x/5.13.0+ encrypted desktop auth decryption with per-variant key caching, and strict desktop read-only isolation. See [DSH Stability Edition](#dsh-stability-edition-0291-dsh4) below.
+> **DSH Stability Edition (`0.2.91-dsh.5`)** — Maintained fork stitching stability modules from [`dingminhua/dsh-connect-workbuddy`](https://github.com/dingminhua/dsh-connect-workbuddy) (MIT) into [`magpie-community/plugins` (`packages/workbuddy`)](https://github.com/magpie-community/plugins/tree/main/packages/workbuddy) (MIT). Adds strictly isolated per-build (`workbuddy` vs `workbuddy-ai`) local Turing Shield SDK `X-Device-Token` on all first-party requests (aligned with official `109144`/`domestic` and `400111`/`overseas`/`turingfraud.net` configs and `main/device-token.js`), `/auth/state` device report headers, WorkBuddy 5.6+/5.12.x/5.13.0+ encrypted desktop auth decryption with per-variant key caching, and strict desktop read-only isolation. See [DSH Stability Edition](#dsh-stability-edition-0291-dsh5) below.
 
 Signs in to the plans of WorkBuddy, Tencent's desktop agent from CodeBuddy.
 It has one provider for each of WorkBuddy's two builds:
@@ -958,7 +958,7 @@ gives it no recheck, and a manual refresh reads the kept one (tracked in
 
 ---
 
-## DSH Stability Edition (`0.2.91-dsh.4`)
+## DSH Stability Edition (`0.2.91-dsh.5`)
 
 This build stitches key stability modules from [`dingminhua/dsh-connect-workbuddy`](https://github.com/dingminhua/dsh-connect-workbuddy) (MIT) into `@magpie-community/opencode-workbuddy-auth`, with **strict separation** between **WorkBuddy (国内版 `workbuddy`)** and **WorkBuddy AI (国际版 `workbuddy-ai`)**:
 
@@ -969,7 +969,7 @@ This build stitches key stability modules from [`dingminhua/dsh-connect-workbudd
      - **AI (`workbuddy-ai`)**: `channelId: 400111`, `productName: "workbuddy-ai"`, `productVersion: "5.13.4"`, `variant: "overseas"`, `tmfServerUrl: "https://www.turingfraud.net"` (passed on macOS 5-arg `configure`)
      - All overridable via `WORKBUDDY_TURING_*` and `WORKBUDDY_AI_TURING_*` env vars.
    - Runs `turing_sdk.node` inside an isolated worker subprocess with 10-minute TTL caching, 24-hour stale grace period, 30-second retry backoff, and singleflight deduplication.
-   - Attaches `X-Device-Token` to both **chat** and **daily check-in** requests when enabled; silently omits `X-Device-Token` if that build's desktop app is not installed (never fabricates fake tokens).
+   - Attaches `X-Device-Token` to **all first-party requests** — chat, usage/billing reads, token refresh, login polling, daily check-in, `/v3/config` & enterprise model lists, `/v2/report`, and speech — matching WorkBuddy 5.13.x's `main/device-token.js` global outbound header provider; also sends `X-Device-Id`, `X-Channel-Device-Id`, and `X-Device-Name` on `/auth/state` matching `main/server.js`. Silently omits `X-Device-Token` if that build's desktop app is not installed (never fabricates fake tokens).
    - Controlled by the Magpie provider switch **Send real X-Device-Token (Turing SDK)** (default: ON) or env vars `WORKBUDDY_DEVICE_SDK_ENABLED` / `WORKBUDDY_AI_DEVICE_SDK_ENABLED` and `WORKBUDDY_TURING_SDK_DIR` / `WORKBUDDY_AI_TURING_SDK_DIR`.
    - Optional strict guard switch **Require real X-Device-Token (fail-closed)** (`require_device_token`, default: OFF; override via `WORKBUDDY_REQUIRE_DEVICE_TOKEN` / `WORKBUDDY_AI_REQUIRE_DEVICE_TOKEN`): blocks chat requests locally with HTTP 503 (`X-Magpie-Sign-In: kept`) whenever no real `X-Device-Token` is available from that build's SDK.
 

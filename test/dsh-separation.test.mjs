@@ -344,4 +344,82 @@ describe("DSH CN / AI strict separation", () => {
       globalThis.fetch = origFetch
     }
   })
+
+  it("attaches per-site X-Device-Token to all first-party requests and device headers to /auth/state", async () => {
+    const origFetch = globalThis.fetch
+    const origEnv = process.env.WORKBUDDY_DEVICE_SDK_ENABLED
+    const origAiEnv = process.env.WORKBUDDY_AI_DEVICE_SDK_ENABLED
+    const calls = []
+    const getHeader = (h, name) => {
+      if (!h) return undefined
+      if (typeof h.get === "function") return h.get(name) ?? undefined
+      const key = Object.keys(h).find((k) => k.toLowerCase() === name.toLowerCase())
+      return key ? h[key] : undefined
+    }
+    const mockSdk = (tok) => ({
+      tokens: {
+        current: async () => tok,
+        readout: () => ({ hasToken: true, fresh: true }),
+        clear: () => {},
+      },
+      info: async () => ({ found: true }),
+      clear: () => {},
+    })
+
+    _internal.setTuringSdk(mockSdk("v3:cn-mock-token"), "workbuddy")
+    _internal.setTuringSdk(mockSdk("v3:ai-mock-token"), "workbuddy-ai")
+    delete process.env.WORKBUDDY_DEVICE_SDK_ENABLED
+    delete process.env.WORKBUDDY_AI_DEVICE_SDK_ENABLED
+
+    globalThis.fetch = async (url, init) => {
+      calls.push({ url: String(url), headers: init?.headers })
+      return new Response(JSON.stringify({ code: 0, data: { models: [], agents: [] } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    }
+
+    try {
+      const cnAcct = { access: "cn-tok", uid: "u-cn", domain: "www.workbuddy.cn" }
+      const aiAcct = { access: "ai-tok", uid: "u-ai", domain: "www.workbuddy.ai" }
+
+      await _internal.call(_internal.SITES.workbuddy, "POST", "/v2/plugin/auth/token/refresh", {}, {})
+      await _internal.call(_internal.SITES["workbuddy-ai"], "POST", "/v2/plugin/auth/state?platform=workbuddy-ai", {}, {})
+      await _internal.meterAsked(_internal.SITES.workbuddy, cnAcct, "/billing/meter/get-user-resource-summary")
+      await _internal.sendReports(_internal.SITES["workbuddy-ai"], aiAcct, [[{ eventCode: "test" }]])
+      await _internal.liveModels(_internal.SITES.workbuddy, cnAcct)
+
+      assert.equal(calls.length, 5)
+      assert.equal(getHeader(calls[0].headers, "x-device-token"), "v3:cn-mock-token")
+      assert.equal(getHeader(calls[0].headers, "x-device-id"), undefined)
+
+      assert.equal(getHeader(calls[1].headers, "x-device-token"), "v3:ai-mock-token")
+      assert.ok(getHeader(calls[1].headers, "x-device-id"))
+      assert.equal(getHeader(calls[1].headers, "x-channel-device-id"), getHeader(calls[1].headers, "x-device-id"))
+      assert.ok(getHeader(calls[1].headers, "x-device-name"))
+
+      assert.equal(getHeader(calls[2].headers, "x-device-token"), "v3:cn-mock-token")
+      assert.equal(getHeader(calls[3].headers, "x-device-token"), "v3:ai-mock-token")
+      assert.equal(getHeader(calls[4].headers, "x-device-token"), "v3:cn-mock-token")
+
+      // Disabling via env suppresses X-Device-Token everywhere
+      calls.length = 0
+      process.env.WORKBUDDY_DEVICE_SDK_ENABLED = "0"
+      await _internal.call(_internal.SITES.workbuddy, "POST", "/v2/plugin/auth/token/refresh", {}, {})
+      await _internal.meterAsked(_internal.SITES.workbuddy, cnAcct, "/billing/meter/get-user-resource-summary")
+      await _internal.sendReports(_internal.SITES["workbuddy-ai"], aiAcct, [[{ eventCode: "test" }]])
+      await _internal.liveModels(_internal.SITES.workbuddy, cnAcct)
+
+      for (const c of calls) {
+        assert.equal(getHeader(c.headers, "x-device-token"), undefined, `expected no X-Device-Token on ${c.url}`)
+      }
+    } finally {
+      globalThis.fetch = origFetch
+      _internal.setTuringSdk(undefined)
+      if (origEnv === undefined) delete process.env.WORKBUDDY_DEVICE_SDK_ENABLED
+      else process.env.WORKBUDDY_DEVICE_SDK_ENABLED = origEnv
+      if (origAiEnv === undefined) delete process.env.WORKBUDDY_AI_DEVICE_SDK_ENABLED
+      else process.env.WORKBUDDY_AI_DEVICE_SDK_ENABLED = origAiEnv
+    }
+  })
 })
