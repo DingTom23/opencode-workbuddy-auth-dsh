@@ -1,6 +1,6 @@
 # @magpie-community/opencode-workbuddy-auth
 
-> **DSH Stability Edition (`0.2.91-dsh.2`)** — Maintained fork stitching stability modules from [`dingminhua/dsh-connect-workbuddy`](https://github.com/dingminhua/dsh-connect-workbuddy) (MIT) into [`magpie-community/plugins` (`packages/workbuddy`)](https://github.com/magpie-community/plugins/tree/main/packages/workbuddy) (MIT). Adds real local Turing Shield SDK `X-Device-Token`, WorkBuddy 5.6+/5.12.x/5.13.0+ encrypted desktop auth decryption, and strict desktop read-only isolation. See [DSH Stability Edition](#dsh-stability-edition-0291-dsh2) below.
+> **DSH Stability Edition (`0.2.91-dsh.3`)** — Maintained fork stitching stability modules from [`dingminhua/dsh-connect-workbuddy`](https://github.com/dingminhua/dsh-connect-workbuddy) (MIT) into [`magpie-community/plugins` (`packages/workbuddy`)](https://github.com/magpie-community/plugins/tree/main/packages/workbuddy) (MIT). Adds strictly isolated per-build (`workbuddy` vs `workbuddy-ai`) local Turing Shield SDK `X-Device-Token` (chat & check-in), WorkBuddy 5.6+/5.12.x/5.13.0+ encrypted desktop auth decryption with per-variant key caching, and strict desktop read-only isolation. See [DSH Stability Edition](#dsh-stability-edition-0291-dsh3) below.
 
 Signs in to the plans of WorkBuddy, Tencent's desktop agent from CodeBuddy.
 It has one provider for each of WorkBuddy's two builds:
@@ -958,21 +958,22 @@ gives it no recheck, and a manual refresh reads the kept one (tracked in
 
 ---
 
-## DSH Stability Edition (`0.2.91-dsh.2`)
+## DSH Stability Edition (`0.2.91-dsh.3`)
 
-This build stitches key stability modules from [`dingminhua/dsh-connect-workbuddy`](https://github.com/dingminhua/dsh-connect-workbuddy) (MIT) into `@magpie-community/opencode-workbuddy-auth`, supporting both **WorkBuddy (国内版 `workbuddy`)** and **WorkBuddy AI (国际版 `workbuddy-ai`)**:
+This build stitches key stability modules from [`dingminhua/dsh-connect-workbuddy`](https://github.com/dingminhua/dsh-connect-workbuddy) (MIT) into `@magpie-community/opencode-workbuddy-auth`, with **strict separation** between **WorkBuddy (国内版 `workbuddy`)** and **WorkBuddy AI (国际版 `workbuddy-ai`)**:
 
 1. **Real `X-Device-Token` via Local Turing Shield SDK (`dsh-turing-sdk.mjs` + `native/turing-sdk/worker.cjs`)**
-   - Automatically discovers your locally installed WorkBuddy / WorkBuddy AI desktop app (`resources/app.asar.unpacked/native/turing-sdk`, including Windows 5.12.x versioned installs, WSL, and macOS).
+   - Discovers each build's desktop app **strictly separately** (`WorkBuddy.exe`/`WorkBuddy-app.exe`/`WorkBuddy.app` for `workbuddy`; `WorkBuddyAI.exe`/`WorkBuddyAI-app.exe`/`WorkBuddy AI.app` for `workbuddy-ai`). `workbuddy-ai` never borrows the China build's desktop executable or Turing SDK.
+   - Maintains separate Turing SDK instances and worker metadata per build (`WorkBuddy` / `5.13.2` for CN; `WorkBuddyAI` / `5.12.5` for AI), overridable via `WORKBUDDY_TURING_*` and `WORKBUDDY_AI_TURING_*` env vars.
    - Runs `turing_sdk.node` inside an isolated worker subprocess with 10-minute TTL caching, 24-hour stale grace period, 30-second retry backoff, and singleflight deduplication.
-   - Silently omits `X-Device-Token` if the desktop app is not installed (never fabricates fake tokens).
-   - Controlled by the Magpie provider switch **Send real X-Device-Token (Turing SDK)** (default: ON) or env vars `WORKBUDDY_DEVICE_SDK_ENABLED=0|1` and `WORKBUDDY_TURING_SDK_DIR=<path>`.
-   - Optional strict guard switch **Require real X-Device-Token (fail-closed)** (`require_device_token`, default: OFF; override via `WORKBUDDY_REQUIRE_DEVICE_TOKEN=1|0`): blocks chat requests locally with HTTP 503 (`X-Magpie-Sign-In: kept`) whenever no real `X-Device-Token` is available.
+   - Attaches `X-Device-Token` to both **chat** and **daily check-in** requests when enabled; silently omits `X-Device-Token` if that build's desktop app is not installed (never fabricates fake tokens).
+   - Controlled by the Magpie provider switch **Send real X-Device-Token (Turing SDK)** (default: ON) or env vars `WORKBUDDY_DEVICE_SDK_ENABLED` / `WORKBUDDY_AI_DEVICE_SDK_ENABLED` and `WORKBUDDY_TURING_SDK_DIR` / `WORKBUDDY_AI_TURING_SDK_DIR`.
+   - Optional strict guard switch **Require real X-Device-Token (fail-closed)** (`require_device_token`, default: OFF; override via `WORKBUDDY_REQUIRE_DEVICE_TOKEN` / `WORKBUDDY_AI_REQUIRE_DEVICE_TOKEN`): blocks chat requests locally with HTTP 503 (`X-Magpie-Sign-In: kept`) whenever no real `X-Device-Token` is available from that build's SDK.
 
 2. **WorkBuddy 5.6+ / 5.12.x / 5.13.0+ Encrypted Desktop Sign-In Support (`dsh-at-rest.mjs`)**
    - Checks WorkBuddy 5.13.0+'s new live credential path (`~/.workbuddy/auth/<authID>.info`) first, then falls back to legacy `CodeBuddyExtension/Data/Public/auth/<authID>.info` (and WSL Windows-host paths).
-   - Decrypts `{$wbEncrypted: 1, envelope}` (`WBEV1` / AES-256-GCM) read-only using the local desktop Electron binary (`ELECTRON_RUN_AS_NODE=1`), with `WORKBUDDY_APP_EXECUTABLE` override support.
+   - Decrypts `{$wbEncrypted: 1, envelope}` (`WBEV1` / AES-256-GCM) read-only using that build's own desktop Electron binary (`ELECTRON_RUN_AS_NODE=1`), with per-variant secret caches (`cn` vs `ai`), multi-executable fallback on `key-mismatch`, and separate env overrides (`WORKBUDDY_APP_EXECUTABLE` / `WORKBUDDY_AI_APP_EXECUTABLE`, `WORKBUDDY_AUTH_FILE` / `WORKBUDDY_AI_AUTH_FILE`).
 
 3. **Strict Desktop Read-Only Isolation**
-   - Controlled by the Magpie provider switch **Keep desktop sign-in strictly read-only** (default: ON, override via `WORKBUDDY_DESKTOP_READONLY=0|1`).
+   - Controlled by the Magpie provider switch **Keep desktop sign-in strictly read-only** (default: ON, override via `WORKBUDDY_DESKTOP_READONLY` / `WORKBUDDY_AI_DESKTOP_READONLY`).
    - Never spends the desktop app's refresh token from Magpie, preventing desktop/Magpie session kick-offs and `12153` refresh-token revocations.

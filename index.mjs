@@ -20,30 +20,72 @@ import { createTuringSdk, isDeviceSdkEnvEnabled } from "./dsh-turing-sdk.mjs"
 const DEVICE_SDK = "device_sdk"
 const REQUIRE_DEVICE_TOKEN = "require_device_token"
 const DESKTOP_READONLY = "desktop_readonly"
-function isRequireDeviceTokenEnv(env = process.env) {
-  const raw = (env["WORKBUDDY_REQUIRE_DEVICE_TOKEN"] ?? "").trim().toLowerCase()
+function siteVariant(site) {
+  if (typeof site === "string") {
+    const s = site.trim().toLowerCase()
+    return s === "ai" || s === "workbuddy-ai" || s === "workbuddy-desktop-ai" ? "ai" : "cn"
+  }
+  return site?.ai ? "ai" : "cn"
+}
+function parseBoolEnv(rawValue) {
+  const raw = String(rawValue ?? "").trim().toLowerCase()
   if (raw === "0" || raw === "false" || raw === "off" || raw === "no") return false
   if (raw === "1" || raw === "true" || raw === "on" || raw === "yes") return true
   return undefined
 }
+function isRequireDeviceTokenEnv(env = process.env, site) {
+  if (site !== undefined) {
+    const specificKey = siteVariant(site) === "ai" ? "WORKBUDDY_AI_REQUIRE_DEVICE_TOKEN" : "WORKBUDDY_CN_REQUIRE_DEVICE_TOKEN"
+    const specific = parseBoolEnv(env[specificKey])
+    if (specific !== undefined) return specific
+  }
+  return parseBoolEnv(env["WORKBUDDY_REQUIRE_DEVICE_TOKEN"])
+}
 function missingDeviceToken(site, reason) {
+  const envVar = site?.ai ? "WORKBUDDY_AI_TURING_SDK_DIR" : "WORKBUDDY_TURING_SDK_DIR"
   const detail = reason ? `: ${reason}` : ""
-  const message = `${site.name} blocked this request because "Require real X-Device-Token" is enabled, but no X-Device-Token is available${detail}. Ensure ${site.name} desktop is installed (or set WORKBUDDY_TURING_SDK_DIR) and "Send real X-Device-Token (Turing SDK)" is on.`
+  const message = `${site.name} blocked this request because "Require real X-Device-Token" is enabled, but no X-Device-Token is available${detail}. Ensure ${site.name} desktop is installed (or set ${envVar}) and "Send real X-Device-Token (Turing SDK)" is on.`
   return new Response(JSON.stringify({ error: { message, type: "service_unavailable", code: "device_token_required" } }), {
     status: 503,
     statusText: "Service Unavailable",
     headers: { "content-type": "application/json", "X-Magpie-Sign-In": "kept" },
   })
 }
-function isDesktopReadonlyEnv(env = process.env) {
-  const raw = (env["WORKBUDDY_DESKTOP_READONLY"] ?? "").trim().toLowerCase()
-  if (raw === "0" || raw === "false" || raw === "off" || raw === "no") return false
-  if (raw === "1" || raw === "true" || raw === "on" || raw === "yes") return true
-  return undefined
+function isDesktopReadonlyEnv(env = process.env, site) {
+  if (site !== undefined) {
+    const specificKey = siteVariant(site) === "ai" ? "WORKBUDDY_AI_DESKTOP_READONLY" : "WORKBUDDY_CN_DESKTOP_READONLY"
+    const specific = parseBoolEnv(env[specificKey])
+    if (specific !== undefined) return specific
+  }
+  return parseBoolEnv(env["WORKBUDDY_DESKTOP_READONLY"])
 }
-let turingSdk = createTuringSdk()
-function setTuringSdk(sdk) {
-  turingSdk = sdk ?? createTuringSdk()
+const turingSdks = new Map()
+function turingSdkFor(site) {
+  const variant = siteVariant(site)
+  let sdk = turingSdks.get(variant)
+  if (!sdk) {
+    const siteObj = typeof site === "object" && site?.id ? site : SITES[variant === "ai" ? "workbuddy-ai" : "workbuddy"]
+    sdk = createTuringSdk({
+      variant,
+      productName: siteObj?.electron?.name ?? (variant === "ai" ? "WorkBuddyAI" : "WorkBuddy"),
+      productVersion: siteObj ? appOf(siteObj) : undefined,
+    })
+    turingSdks.set(variant, sdk)
+  }
+  return sdk
+}
+function setTuringSdk(sdk, site) {
+  if (site !== undefined) {
+    const variant = siteVariant(site)
+    if (sdk) turingSdks.set(variant, sdk)
+    else turingSdks.delete(variant)
+    return
+  }
+  turingSdks.clear()
+  if (sdk) {
+    turingSdks.set("cn", sdk)
+    turingSdks.set("ai", sdk)
+  }
 }
 
 // SIGN_IN is how a browser sign-in waits for WorkBuddy to confirm it:
@@ -4420,7 +4462,7 @@ function sameAccount(a, b) {
 // 2) Legacy CodeBuddyExtension/Data/Public/auth/<authID>.info
 // 3) WSL Windows-host auth directories when running inside WSL
 function desktopFiles(site) {
-  return desktopAuthFileCandidates(site.authID)
+  return desktopAuthFileCandidates(site.authID, { variant: siteVariant(site) })
 }
 
 // desktopFile is the first existing desktop auth file (or the default path).
@@ -4448,7 +4490,7 @@ async function readDesktop(site, decryptOpts = {}) {
     }
     let f = raw
     if (hasEncryptedFields(f)) {
-      const opened = await decryptAuthRecord(f, decryptOpts)
+      const opened = await decryptAuthRecord(f, { variant: siteVariant(site), ...decryptOpts })
       if (!opened.ok) continue
       f = opened.record
     }
@@ -4696,14 +4738,14 @@ const statusText = (n) => STATUS_TEXT[n] || `HTTP ${n}`
 // meterAsked is the billing API's reply to path, asked with a's sign-in.
 // The check-in's calls carry the desktop's check-in user agent, and its
 // credit reads the language it asks them in, where the site has them.
-function meterAsked(site, a, path, body = {}, signal = AbortSignal.timeout(20000)) {
+function meterAsked(site, a, path, body = {}, signal = AbortSignal.timeout(20000), extraHeaders = {}) {
   const agent = (CHECKIN_PATHS.has(path) && checkinAgent(site)) || "WorkBuddy/" + appOf(site)
   const lang = RESOURCE_PATHS.has(path) && site.billingLanguage ? { "Accept-Language": site.billingLanguage } : {}
   return fetch(endpointOf(site, a) + path, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json", "User-Agent": agent,
       Authorization: "Bearer " + a.access, "X-User-Id": a.uid ?? "", "X-Domain": domainOf(site, a), "X-Product": "SaaS",
-      "X-IDE-Type": "WorkBuddy", ...lang, ...enterpriseHeaders(a) },
+      "X-IDE-Type": "WorkBuddy", ...lang, ...enterpriseHeaders(a), ...extraHeaders },
     body: JSON.stringify(body),
     signal,
   })
@@ -4962,8 +5004,8 @@ function signedOut(site, a, why, expired, note) {
 
 // meter asks the billing API as magpie's built-in did, its errors said
 // the same: WorkBuddy's message, else its code, else the HTTP status.
-async function meter(site, a, path, body = {}) {
-  const res = await meterAsked(site, a, path, body)
+async function meter(site, a, path, body = {}, extraHeaders = {}) {
+  const res = await meterAsked(site, a, path, body, undefined, extraHeaders)
   const raw = await res.text()
   let env = {}
   let parsed = true
@@ -5044,10 +5086,11 @@ function checkinRefused(e, now = Date.now()) {
 // was true). Transient upstream failures are asked again twice (the
 // bounded retry quota-hub observed on the billing endpoint; callers may
 // shorten the waits for a test).
-async function checkinOf(site, a, { waits = [0, 0] } = {}) {
+async function checkinOf(site, a, { waits = [0, 0], deviceToken } = {}) {
+  const extra = deviceToken ? { "X-Device-Token": deviceToken } : {}
   let status
   try {
-    status = await meter(site, a, "/v2/billing/meter/checkin-activity-status")
+    status = await meter(site, a, "/v2/billing/meter/checkin-activity-status", {}, extra)
   } catch (e) {
     if (e?.code === 1001) return { outcome: "done" }
     // a reply WorkBuddy sent is the day's failed answer; only a request
@@ -5067,7 +5110,7 @@ async function checkinOf(site, a, { waits = [0, 0] } = {}) {
     let i = 0
     while (i < paths.length) {
       try {
-        const got = await meter(site, a, paths[i++])
+        const got = await meter(site, a, paths[i++], {}, extra)
         // the claim's own answer, as the built-in hands it on: the credit
         // and streak it granted and what it said, for the card
         const credit = Number(got?.credit)
@@ -7779,17 +7822,17 @@ function makePlugin(site) {
   // OpenCode, with no magpie, has it on
   const dshOff = () => magpie?.option?.(site.id, HIDE_DSH) !== false
   const deviceSdkOn = () => {
-    const envVal = isDeviceSdkEnvEnabled()
+    const envVal = isDeviceSdkEnvEnabled(process.env, siteVariant(site))
     if (envVal !== undefined) return envVal
     return magpie?.option?.(site.id, DEVICE_SDK) !== false
   }
   const requireDeviceTokenOn = () => {
-    const envVal = isRequireDeviceTokenEnv()
+    const envVal = isRequireDeviceTokenEnv(process.env, site)
     if (envVal !== undefined) return envVal
     return magpie?.option?.(site.id, REQUIRE_DEVICE_TOKEN) === true
   }
   const desktopReadonlyOn = () => {
-    const envVal = isDesktopReadonlyEnv()
+    const envVal = isDesktopReadonlyEnv(process.env, site)
     if (envVal !== undefined) return envVal
     return magpie?.option?.(site.id, DESKTOP_READONLY) !== false
   }
@@ -7977,7 +8020,13 @@ function makePlugin(site) {
           if (e?.signIn === "expired") return { outcome: "ineligible", message: refusedText(site, auth, e?.why ?? e?.message ?? String(e)) }
           throw e
         }
-        const got = await checkinOf(site, a, { waits: [2000, 4000] })
+        let deviceToken
+        if (deviceSdkOn()) {
+          try {
+            deviceToken = await turingSdkFor(site).tokens.current()
+          } catch {}
+        }
+        const got = await checkinOf(site, a, { waits: [2000, 4000], deviceToken })
         if (got.outcome === "claimed" || got.outcome === "done") {
           answered(site, a, "a check-in")
           relist(a) // its credits are a package of their own
@@ -8017,38 +8066,38 @@ function makePlugin(site) {
         {
           key: DEVICE_SDK,
           label: "Send real X-Device-Token (Turing SDK)",
-          description: `Uses the locally installed ${site.name} desktop Turing Shield SDK in an isolated worker process to attach a real X-Device-Token header on chat requests. Silently omitted if desktop is not installed. Overridden by WORKBUDDY_DEVICE_SDK_ENABLED.`,
+          description: `Uses the locally installed ${site.name} desktop Turing Shield SDK in an isolated worker process to attach a real X-Device-Token header on chat and check-in requests. Strictly isolated per build; silently omitted if ${site.name} desktop is not installed. Overridden by ${site.ai ? "WORKBUDDY_AI_DEVICE_SDK_ENABLED" : "WORKBUDDY_DEVICE_SDK_ENABLED"}.`,
           default: true,
           labels: { zh: "发送真实设备令牌 (Turing SDK)", "zh-TW": "傳送真實裝置權杖 (Turing SDK)", ja: "実デバイストークンを送信 (Turing SDK)", de: "Echtes X-Device-Token senden (Turing SDK)" },
           descriptions: {
-            zh: `调用本机已安装的 ${site.name} 桌面端 Turing Shield SDK（隔离独立子进程），在对话请求中附带真实 X-Device-Token 请求头，降低风控掉线率。未安装桌面端时静默跳过。可用 WORKBUDDY_DEVICE_SDK_ENABLED 覆盖。`,
-            "zh-TW": `呼叫本機已安裝的 ${site.name} 桌面端 Turing Shield SDK（隔離子程序），在對話請求中附帶真實 X-Device-Token 標頭。未安裝桌面端時靜默跳過。可用 WORKBUDDY_DEVICE_SDK_ENABLED 覆蓋。`,
-            ja: `ローカルの ${site.name} デスクトップ版 Turing Shield SDK を分離ワーカーで呼び出し、チャットリクエストに本物の X-Device-Token を付与します。未インストール時は自動スキップ。`,
-            de: `Verwendet das lokal installierte ${site.name} Desktop Turing Shield SDK in einem isolierten Worker, um ein echtes X-Device-Token zu senden. Wird übersprungen, falls nicht installiert.`,
+            zh: `调用本机已安装的 ${site.name} 桌面端 Turing Shield SDK（隔离独立子进程，国内版/国际版严格分离），在对话和签到请求中附带真实 X-Device-Token 请求头，降低风控掉线率。未安装 ${site.name} 桌面端时静默跳过。可用 ${site.ai ? "WORKBUDDY_AI_DEVICE_SDK_ENABLED" : "WORKBUDDY_DEVICE_SDK_ENABLED"} 覆盖。`,
+            "zh-TW": `呼叫本機已安裝的 ${site.name} 桌面端 Turing Shield SDK（隔離子程序，國內版/國際版嚴格分離），在對話和簽到請求中附帶真實 X-Device-Token 標頭。未安裝 ${site.name} 桌面端時靜默跳過。可用 ${site.ai ? "WORKBUDDY_AI_DEVICE_SDK_ENABLED" : "WORKBUDDY_DEVICE_SDK_ENABLED"} 覆蓋。`,
+            ja: `ローカルの ${site.name} デスクトップ版 Turing Shield SDK を分離ワーカーで呼び出し、チャットとチェックインに本物の X-Device-Token を付与します。未インストール時は自動スキップ。`,
+            de: `Verwendet das lokal installierte ${site.name} Desktop Turing Shield SDK in einem isolierten Worker, um ein echtes X-Device-Token bei Chat- und Check-in-Anfragen zu senden.`,
           },
         },
         {
           key: REQUIRE_DEVICE_TOKEN,
           label: "Require real X-Device-Token (fail-closed)",
-          description: `Blocks ${site.name} chat requests locally (HTTP 503, sign-in kept) whenever no real X-Device-Token is available from the Turing SDK, preventing unprotected requests from going out. Overridden by WORKBUDDY_REQUIRE_DEVICE_TOKEN.`,
+          description: `Blocks ${site.name} chat requests locally (HTTP 503, sign-in kept) whenever no real X-Device-Token is available from ${site.name}'s own Turing SDK, preventing unprotected requests from going out. Overridden by ${site.ai ? "WORKBUDDY_AI_REQUIRE_DEVICE_TOKEN" : "WORKBUDDY_REQUIRE_DEVICE_TOKEN"}.`,
           default: false,
           labels: { zh: "无设备令牌时拦截请求（严格模式）", "zh-TW": "無裝置權杖時攔截請求（嚴格模式）", ja: "デバイストークン未取得時にブロック", de: "Echtes X-Device-Token erzwingen" },
           descriptions: {
-            zh: `开启后，如果未能通过本机 Turing SDK 获取到真实的 X-Device-Token，则在本地直接拦截该次对话请求（返回 503，不标记账号掉线），防止裸奔请求发出。可用 WORKBUDDY_REQUIRE_DEVICE_TOKEN=1/0 覆盖。`,
-            "zh-TW": `開啟後，若未能透過本機 Turing SDK 取得真實 X-Device-Token，則在本地直接攔截該次對話請求（回傳 503，不標記帳號登出）。可用 WORKBUDDY_REQUIRE_DEVICE_TOKEN=1/0 覆蓋。`,
-            ja: `有効にすると、Turing SDK から本物の X-Device-Token を取得できない場合にチャットリクエストをローカルで遮断します（503、サインイン維持）。`,
-            de: `Blockiert Chat-Anfragen lokal (503, Anmeldung bleibt erhalten), wenn kein echtes X-Device-Token vom Turing SDK verfügbar ist.`,
+            zh: `开启后，如果未能通过 ${site.name} 桌面端 Turing SDK 获取到真实的 X-Device-Token，则在本地直接拦截该次对话请求（返回 503，不标记账号掉线），防止裸奔请求发出。可用 ${site.ai ? "WORKBUDDY_AI_REQUIRE_DEVICE_TOKEN=1/0" : "WORKBUDDY_REQUIRE_DEVICE_TOKEN=1/0"} 覆盖。`,
+            "zh-TW": `開啟後，若未能透過 ${site.name} 桌面端 Turing SDK 取得真實 X-Device-Token，則在本地直接攔截該次對話請求（回傳 503，不標記帳號登出）。可用 ${site.ai ? "WORKBUDDY_AI_REQUIRE_DEVICE_TOKEN=1/0" : "WORKBUDDY_REQUIRE_DEVICE_TOKEN=1/0"} 覆蓋。`,
+            ja: `有効にすると、${site.name} の Turing SDK から本物の X-Device-Token を取得できない場合にチャットリクエストをローカルで遮断します（503、サインイン維持）。`,
+            de: `Blockiert Chat-Anfragen lokal (503, Anmeldung bleibt erhalten), wenn kein echtes X-Device-Token vom ${site.name} Turing SDK verfügbar ist.`,
           },
         },
         {
           key: DESKTOP_READONLY,
           label: "Keep desktop sign-in strictly read-only",
-          description: `Never spend ${site.name} desktop's refresh token from Magpie, even near expiry, so the desktop app is never signed out. Overridden by WORKBUDDY_DESKTOP_READONLY.`,
+          description: `Never spend ${site.name} desktop's refresh token from Magpie, even near expiry, so the desktop app is never signed out. Overridden by ${site.ai ? "WORKBUDDY_AI_DESKTOP_READONLY" : "WORKBUDDY_DESKTOP_READONLY"}.`,
           default: true,
           labels: { zh: "桌面端凭据严格只读（防互踢）", "zh-TW": "桌面端憑證嚴格唯讀（防互踢）", ja: "デスクトップ認証を読み取り専用に保つ", de: "Desktop-Anmeldung strikt schreibgeschützt" },
           descriptions: {
-            zh: `永远不在 Magpie 中消耗 ${site.name} 桌面端的 refresh token，避免与桌面端互踢或触发 12153 吊销。可用 WORKBUDDY_DESKTOP_READONLY 覆盖。`,
-            "zh-TW": `永遠不在 Magpie 中消耗 ${site.name} 桌面端的 refresh token，避免與桌面端互踢。可用 WORKBUDDY_DESKTOP_READONLY 覆蓋。`,
+            zh: `永远不在 Magpie 中消耗 ${site.name} 桌面端的 refresh token，避免与桌面端互踢或触发 12153 吊销。可用 ${site.ai ? "WORKBUDDY_AI_DESKTOP_READONLY" : "WORKBUDDY_DESKTOP_READONLY"} 覆盖。`,
+            "zh-TW": `永遠不在 Magpie 中消耗 ${site.name} 桌面端的 refresh token，避免與桌面端互踢。可用 ${site.ai ? "WORKBUDDY_AI_DESKTOP_READONLY" : "WORKBUDDY_DESKTOP_READONLY"} 覆蓋。`,
             ja: `Magpie から ${site.name} デスクトップのリフレッシュトークンを消費せず、デスクトップ版のログアウトを防ぎます。`,
             de: `Verbraucht niemals das Refresh-Token von ${site.name} Desktop, damit die Desktop-App nicht abgemeldet wird.`,
           },
@@ -8140,11 +8189,12 @@ function makePlugin(site) {
             if (signedWith) changed = true
             chatHeaders(site, headers, chat?.model)
             if (deviceSdkOn()) {
-              const deviceToken = await turingSdk.tokens.current()
+              const sdk = turingSdkFor(site)
+              const deviceToken = await sdk.tokens.current()
               if (deviceToken) headers.set("X-Device-Token", deviceToken)
               else {
                 headers.delete("X-Device-Token")
-                if (requireDeviceTokenOn()) return missingDeviceToken(site, turingSdk.tokens.readout().lastError)
+                if (requireDeviceTokenOn()) return missingDeviceToken(site, sdk.tokens.readout().lastError)
               }
             } else {
               headers.delete("X-Device-Token")
@@ -8237,11 +8287,12 @@ function makePlugin(site) {
               sign(site, a, headers)
               chatHeaders(site, headers, model)
               if (deviceSdkOn()) {
-                const deviceToken = await turingSdk.tokens.current()
+                const sdk = turingSdkFor(site)
+                const deviceToken = await sdk.tokens.current()
                 if (deviceToken) headers.set("X-Device-Token", deviceToken)
                 else {
                   headers.delete("X-Device-Token")
-                  if (requireDeviceTokenOn()) return missingDeviceToken(site, turingSdk.tokens.readout().lastError)
+                  if (requireDeviceTokenOn()) return missingDeviceToken(site, sdk.tokens.readout().lastError)
                 }
               } else {
                 headers.delete("X-Device-Token")
@@ -8776,4 +8827,4 @@ export const WorkBuddyAuthPlugin = makePlugin(SITES.workbuddy)
 export const WorkBuddyAIAuthPlugin = makePlugin(SITES["workbuddy-ai"])
 
 // for tests
-export const _internal = { DEVICE_SDK, REQUIRE_DEVICE_TOKEN, DESKTOP_READONLY, setTuringSdk, getTuringSdk: () => turingSdk, desktopFiles, readDesktop, clearDesktopSecretCache, answeredAt, refusedAt, refusedAnew, agedTurns, checkinRefused, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, invalidAt, invalidKey, keepInvalid, dropInvalid, tokenDigest, readState, stateFile, installedClient, clientVersionOf, CLIENT_VERSIONS, APP_BUNDLE, APP_BUNDLE_AI, appOf, cliOf, buildOf, checkinAgent, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, normalizeParts, FILE_TEXT_MAX, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, LISTS_KEPT, CHAT_SETTLES, repriced, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, unechoed, echoText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, refusedSignIn, signInGone, signInUnsure, unsure, failed, UNSURE_MOST, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, KIMI_WINDOW_AI, AI_WINDOWS }
+export const _internal = { DEVICE_SDK, REQUIRE_DEVICE_TOKEN, DESKTOP_READONLY, siteVariant, turingSdkFor, setTuringSdk, getTuringSdk: (site = "cn") => turingSdkFor(site), desktopFiles, readDesktop, clearDesktopSecretCache, answeredAt, refusedAt, refusedAnew, agedTurns, checkinRefused, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, invalidAt, invalidKey, keepInvalid, dropInvalid, tokenDigest, readState, stateFile, installedClient, clientVersionOf, CLIENT_VERSIONS, APP_BUNDLE, APP_BUNDLE_AI, appOf, cliOf, buildOf, checkinAgent, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, normalizeParts, FILE_TEXT_MAX, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, LISTS_KEPT, CHAT_SETTLES, repriced, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, unechoed, echoText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, refusedSignIn, signInGone, signInUnsure, unsure, failed, UNSURE_MOST, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, KIMI_WINDOW_AI, AI_WINDOWS }

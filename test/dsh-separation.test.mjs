@@ -1,0 +1,297 @@
+import assert from "node:assert/strict"
+import { createCipheriv, randomBytes } from "node:crypto"
+import { join, resolve } from "node:path"
+import { describe, it } from "node:test"
+import {
+  clearDesktopSecretCache,
+  decryptAuthRecord,
+  deriveAtRestKey,
+  desktopAuthFileCandidates,
+  discoverAppExecutables,
+  keyIdOf,
+} from "../dsh-at-rest.mjs"
+import {
+  matchesExecutableVariant,
+  normalizeVariant,
+  resolveVersionedWindowsExecutable,
+} from "../dsh-host-env.mjs"
+import {
+  TURING_AI_PRODUCT_NAME,
+  TURING_PRODUCT_NAME,
+  buildWorkerEnv,
+  discoverTuringSdkDir,
+  isDeviceSdkEnvEnabled,
+  turingConfigForVariant,
+} from "../dsh-turing-sdk.mjs"
+import { _internal } from "../index.mjs"
+
+function sealValue(plaintext, secret, suite = 1) {
+  const key = deriveAtRestKey(secret)
+  const keyId = keyIdOf(key)
+  const nonce = randomBytes(12)
+  const aadMagic = Buffer.from("WB-AAD\0", "ascii")
+  const version = Buffer.from([1])
+  const lenPref = (str) => {
+    const b = Buffer.from(str, "utf8")
+    const l = Buffer.allocUnsafe(4)
+    l.writeUInt32BE(b.length, 0)
+    return Buffer.concat([l, b])
+  }
+  const suiteBytes = Buffer.allocUnsafe(4)
+  suiteBytes.writeUInt32BE(suite, 0)
+  const framing = Buffer.from([2, 0, 0])
+  const aad = Buffer.concat([
+    aadMagic,
+    version,
+    lenPref("WBEV1"),
+    lenPref("sym-v1"),
+    suiteBytes,
+    lenPref(keyId),
+    framing,
+  ])
+  const cipher = createCipheriv("aes-256-gcm", key, nonce)
+  cipher.setAAD(aad)
+  const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()])
+  const tag = cipher.getAuthTag()
+  const envelope = Buffer.from(
+    JSON.stringify({
+      v: "WBEV1",
+      alg: "sym-v1",
+      suite,
+      keyId,
+      n: nonce.toString("base64"),
+      c: Buffer.concat([ciphertext, tag]).toString("base64"),
+    }),
+  ).toString("base64")
+  return { $wbEncrypted: 1, envelope }
+}
+
+describe("DSH CN / AI strict separation", () => {
+  it("normalizes variants and matches executable paths strictly", () => {
+    assert.equal(normalizeVariant("workbuddy"), "cn")
+    assert.equal(normalizeVariant("cn"), "cn")
+    assert.equal(normalizeVariant("workbuddy-ai"), "ai")
+    assert.equal(normalizeVariant("workbuddy-desktop-ai"), "ai")
+    assert.equal(normalizeVariant("ai"), "ai")
+    assert.equal(normalizeVariant(undefined), "any")
+
+    assert.equal(matchesExecutableVariant("D:\\Programs\\workbuddy-cn\\WorkBuddy.exe", "cn"), true)
+    assert.equal(matchesExecutableVariant("D:\\Programs\\workbuddy-cn\\WorkBuddy.exe", "ai"), false)
+    assert.equal(matchesExecutableVariant("D:\\Programs\\workbuddy-cn\\versions\\5.13.2\\WorkBuddy-app.exe", "cn"), true)
+    assert.equal(matchesExecutableVariant("D:\\Programs\\workbuddy-cn\\versions\\5.13.2\\WorkBuddy-app.exe", "ai"), false)
+
+    assert.equal(matchesExecutableVariant("D:\\Programs\\workbuddy-ai\\WorkBuddyAI.exe", "ai"), true)
+    assert.equal(matchesExecutableVariant("D:\\Programs\\workbuddy-ai\\WorkBuddyAI.exe", "cn"), false)
+    assert.equal(matchesExecutableVariant("D:\\Programs\\workbuddy-ai\\versions\\5.12.5\\WorkBuddyAI-app.exe", "ai"), true)
+    assert.equal(matchesExecutableVariant("D:\\Programs\\workbuddy-ai\\versions\\5.12.5\\WorkBuddyAI-app.exe", "cn"), false)
+
+    assert.equal(matchesExecutableVariant("/Applications/WorkBuddy.app/Contents/MacOS/WorkBuddy", "cn"), true)
+    assert.equal(matchesExecutableVariant("/Applications/WorkBuddy.app/Contents/MacOS/WorkBuddy", "ai"), false)
+    assert.equal(matchesExecutableVariant("/Applications/WorkBuddy AI.app/Contents/MacOS/WorkBuddy AI", "ai"), true)
+    assert.equal(matchesExecutableVariant("/Applications/WorkBuddy AI.app/Contents/MacOS/WorkBuddy AI", "cn"), false)
+    assert.equal(matchesExecutableVariant("/Applications/WorkBuddy AI.app/Contents/MacOS/WorkBuddy", "ai"), true)
+    assert.equal(matchesExecutableVariant("/Applications/WorkBuddy AI.app/Contents/MacOS/WorkBuddy", "cn"), false)
+  })
+
+  it("resolves versioned Windows executables per variant only", () => {
+    const files = new Set([
+      "C:\\Apps\\Mixed\\versions\\5.13.2\\resources\\app.asar",
+      "C:\\Apps\\Mixed\\versions\\5.13.2\\WorkBuddy-app.exe",
+      "C:\\Apps\\Mixed\\versions\\5.12.5\\resources\\app.asar",
+      "C:\\Apps\\Mixed\\versions\\5.12.5\\WorkBuddyAI-app.exe",
+    ])
+    const probe = {
+      exists: (p) => files.has(p),
+      readFile: () => undefined,
+      readDir: () => ["5.13.2", "5.12.5"],
+    }
+    assert.equal(
+      resolveVersionedWindowsExecutable("C:\\Apps\\Mixed\\WorkBuddy.exe", probe, undefined, "cn"),
+      "C:\\Apps\\Mixed\\versions\\5.13.2\\WorkBuddy-app.exe",
+    )
+    assert.equal(
+      resolveVersionedWindowsExecutable("C:\\Apps\\Mixed\\WorkBuddyAI.exe", probe, undefined, "ai"),
+      "C:\\Apps\\Mixed\\versions\\5.12.5\\WorkBuddyAI-app.exe",
+    )
+  })
+
+  it("isolates discoverAppExecutables and env overrides for cn vs ai", async () => {
+    const existing = new Set([
+      "C:\\CN\\WorkBuddy.exe",
+      "C:\\AI\\WorkBuddyAI.exe",
+      "C:\\Users\\Test\\AppData\\Local\\Programs\\WorkBuddy\\WorkBuddy.exe",
+      "C:\\Users\\Test\\AppData\\Local\\Programs\\WorkBuddyAI\\WorkBuddyAI.exe",
+    ])
+    const optsBase = {
+      platform: "win32",
+      home: "C:\\Users\\Test",
+      exists: (p) => existing.has(p),
+      probe: { exists: (p) => existing.has(p), readFile: () => undefined, readDir: () => [] },
+      queryRegistry: false,
+      env: {
+        LOCALAPPDATA: "C:\\Users\\Test\\AppData\\Local",
+        WORKBUDDY_APP_EXECUTABLE: "C:\\CN\\WorkBuddy.exe",
+        WORKBUDDY_AI_APP_EXECUTABLE: "C:\\AI\\WorkBuddyAI.exe",
+      },
+    }
+
+    const cnExes = await discoverAppExecutables({ ...optsBase, variant: "cn" })
+    const aiExes = await discoverAppExecutables({ ...optsBase, variant: "ai" })
+    assert.ok(cnExes.includes("C:\\CN\\WorkBuddy.exe"))
+    assert.ok(!cnExes.some((p) => /WorkBuddyAI/i.test(p)))
+    assert.ok(aiExes.includes("C:\\AI\\WorkBuddyAI.exe"))
+    assert.ok(!aiExes.some((p) => /\\WorkBuddy\.exe$/i.test(p) || /C:\\CN\\/i.test(p)))
+
+    // AI must NOT inherit WORKBUDDY_APP_EXECUTABLE when its own env var is unset
+    const aiNoOverride = await discoverAppExecutables({
+      ...optsBase,
+      variant: "ai",
+      env: {
+        LOCALAPPDATA: "C:\\Users\\Test\\AppData\\Local",
+        WORKBUDDY_APP_EXECUTABLE: "C:\\CN\\WorkBuddy.exe",
+      },
+    })
+    assert.ok(!aiNoOverride.includes("C:\\CN\\WorkBuddy.exe"))
+  })
+
+  it("isolates desktopAuthFileCandidates env overrides for cn vs ai", () => {
+    const env = {
+      WORKBUDDY_AUTH_FILE: "/custom/cn.info",
+      WORKBUDDY_AI_AUTH_FILE: "/custom/ai.info",
+      LOCALAPPDATA: "C:\\Local",
+      APPDATA: "C:\\Roaming",
+    }
+    const cnFiles = desktopAuthFileCandidates("workbuddy-desktop", { platform: "linux", home: "/home/u", env })
+    const aiFiles = desktopAuthFileCandidates("workbuddy-desktop-ai", { platform: "linux", home: "/home/u", env })
+    assert.equal(cnFiles[0], "/custom/cn.info")
+    assert.ok(!cnFiles.includes("/custom/ai.info"))
+    assert.equal(aiFiles[0], "/custom/ai.info")
+    assert.ok(!aiFiles.includes("/custom/cn.info"))
+  })
+
+  it("decrypts distinct CN and AI encrypted records without secret cache collisions and probes fallback exes", async () => {
+    clearDesktopSecretCache()
+    const cnSecret = "cn-secret-value-1234567890"
+    const aiSecret = "ai-secret-value-0987654321"
+    const cnRecord = {
+      auth: { accessToken: sealValue("cn-access-token", cnSecret) },
+      account: { uid: "cn-uid" },
+    }
+    const aiRecord = {
+      auth: { accessToken: sealValue("ai-access-token", aiSecret) },
+      account: { uid: "ai-uid" },
+    }
+
+    const cnOut = await decryptAuthRecord(cnRecord, {
+      variant: "cn",
+      executables: ["cn-exe"],
+      extract: async () => cnSecret,
+    })
+    const aiOut = await decryptAuthRecord(aiRecord, {
+      variant: "ai",
+      executables: ["ai-exe"],
+      extract: async () => aiSecret,
+    })
+    assert.equal(cnOut.ok, true)
+    assert.equal(cnOut.record.auth.accessToken, "cn-access-token")
+    assert.equal(aiOut.ok, true)
+    assert.equal(aiOut.record.auth.accessToken, "ai-access-token")
+
+    // Multi-exe fallback on key-mismatch
+    const fallbackOut = await decryptAuthRecord(aiRecord, {
+      variant: "ai",
+      executables: ["wrong-exe", "right-ai-exe"],
+      extract: async (exe) => (exe === "right-ai-exe" ? aiSecret : cnSecret),
+    })
+    assert.equal(fallbackOut.ok, true)
+    assert.equal(fallbackOut.record.auth.accessToken, "ai-access-token")
+  })
+
+  it("isolates Turing SDK discovery and worker env for cn vs ai", async () => {
+    const cnDir = resolve("tmp-cn-sdk")
+    const aiDir = resolve("tmp-ai-sdk")
+    const existing = new Set([
+      join(cnDir, "turing_sdk.node"),
+      join(aiDir, "turing_sdk.node"),
+      "D:\\CN\\versions\\5.13.2\\WorkBuddy-app.exe",
+      "D:\\CN\\versions\\5.13.2\\resources\\app.asar.unpacked\\native\\turing-sdk\\turing_sdk.node",
+    ])
+    const env = {
+      WORKBUDDY_TURING_SDK_DIR: cnDir,
+      WORKBUDDY_AI_TURING_SDK_DIR: aiDir,
+    }
+    const cnDisc = await discoverTuringSdkDir({ variant: "cn", env, exists: (p) => existing.has(p) })
+    const aiDisc = await discoverTuringSdkDir({ variant: "ai", env, exists: (p) => existing.has(p) })
+    assert.equal(cnDisc.found, true)
+    assert.equal(cnDisc.variant, "cn")
+    assert.equal(aiDisc.found, true)
+    assert.equal(aiDisc.variant, "ai")
+    assert.notEqual(cnDisc.sdkDir, aiDisc.sdkDir)
+
+    // AI must NOT borrow CN desktop executables when AI isn't installed
+    const aiNoBorrow = await discoverTuringSdkDir({
+      variant: "ai",
+      env: {},
+      executables: [],
+      exists: (p) => existing.has(p),
+    })
+    assert.equal(aiNoBorrow.found, false)
+    assert.equal(aiNoBorrow.variant, "ai")
+    assert.match(aiNoBorrow.reason, /WorkBuddy AI/)
+
+    const cnCfg = turingConfigForVariant("cn", {})
+    const aiCfg = turingConfigForVariant("ai", {})
+    assert.equal(cnCfg.productName, TURING_PRODUCT_NAME)
+    assert.equal(aiCfg.productName, TURING_AI_PRODUCT_NAME)
+
+    const cnEnv = buildWorkerEnv("/cn-sdk", { variant: "cn", env: {} })
+    const aiEnv = buildWorkerEnv("/ai-sdk", { variant: "ai", env: {} })
+    assert.equal(cnEnv.TURING_PRODUCT_NAME, "WorkBuddy")
+    assert.equal(aiEnv.TURING_PRODUCT_NAME, "WorkBuddyAI")
+    assert.equal(cnEnv.TURING_PRODUCT_VERSION, "5.13.2")
+    assert.equal(aiEnv.TURING_PRODUCT_VERSION, "5.12.5")
+
+    assert.equal(isDeviceSdkEnvEnabled({ WORKBUDDY_DEVICE_SDK_ENABLED: "1", WORKBUDDY_AI_DEVICE_SDK_ENABLED: "0" }, "ai"), false)
+    assert.equal(isDeviceSdkEnvEnabled({ WORKBUDDY_DEVICE_SDK_ENABLED: "1", WORKBUDDY_AI_DEVICE_SDK_ENABLED: "0" }, "cn"), true)
+    assert.equal(isDeviceSdkEnvEnabled({ WORKBUDDY_DEVICE_SDK_ENABLED: "0" }, "ai"), false)
+  })
+
+  it("keeps separate Turing SDK instances in index.mjs and sends X-Device-Token on check-in", async () => {
+    const cnSdk = _internal.getTuringSdk("workbuddy")
+    const aiSdk = _internal.getTuringSdk("workbuddy-ai")
+    assert.notEqual(cnSdk, aiSdk)
+    assert.equal(_internal.siteVariant(_internal.SITES.workbuddy), "cn")
+    assert.equal(_internal.siteVariant(_internal.SITES["workbuddy-ai"]), "ai")
+
+    const origFetch = globalThis.fetch
+    const calls = []
+    globalThis.fetch = async (url, init) => {
+      calls.push({ url: String(url), headers: init?.headers ?? {} })
+      if (String(url).includes("checkin-activity-status")) {
+        return new Response(JSON.stringify({ code: 0, data: { active: true, today_checked_in: false } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })
+      }
+      return new Response(JSON.stringify({ code: 0, data: { credit: 100, streak_days: 3, message: "ok" } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    }
+    try {
+      const res = await _internal.checkinOf(
+        _internal.SITES["workbuddy-ai"],
+        { access: "tok", uid: "u1", domain: "www.workbuddy.ai" },
+        { waits: [0], deviceToken: "v3:test-device-token" },
+      )
+      assert.equal(res.outcome, "claimed")
+      assert.equal(calls.length, 2)
+      assert.equal(calls[0].headers["X-Device-Token"], "v3:test-device-token")
+      assert.equal(calls[1].headers["X-Device-Token"], "v3:test-device-token")
+      assert.ok(calls[0].url.includes("/v2/billing/meter/checkin-activity-status"))
+      assert.ok(calls[1].url.includes("/v2/billing/meter/daily-checkin"))
+    } finally {
+      globalThis.fetch = origFetch
+    }
+  })
+})

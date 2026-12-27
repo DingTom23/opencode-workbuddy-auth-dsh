@@ -13,10 +13,13 @@ import { promisify } from "node:util"
 import {
   APP_EXECUTABLE_NAMES,
   VERSIONED_EXECUTABLE_NAMES,
-  WINDOWS_APP_SUBDIRECTORIES,
+  executableNamesForVariant,
   existsSyncNoAsar,
+  matchesExecutableVariant,
+  normalizeVariant,
   resolveHostEnvironment,
   resolveVersionedWindowsExecutable,
+  windowsSubdirsForVariant,
 } from "./dsh-host-env.mjs"
 
 const execFileAsync = promisify(execFile)
@@ -335,6 +338,7 @@ export async function discoverAppExecutables(options = {}) {
   const probe = options.probe ?? WINDOWS_DEFAULT_PROBE
   const readFile = options.readFile ?? ((p) => readFileSync(p, "utf8"))
   const host = options.host ?? resolveHostEnvironment({ platform, env })
+  const variant = normalizeVariant(options.variant)
 
   const out = []
   const seen = new Set()
@@ -347,28 +351,47 @@ export async function discoverAppExecutables(options = {}) {
     out.push(candidate)
   }
 
-  // 1. Explicit env override
-  const envExe = (env["WORKBUDDY_APP_EXECUTABLE"] ?? "").trim()
-  if (envExe) {
+  // 1. Explicit env override (strictly isolated per variant)
+  const envKeys =
+    variant === "ai"
+      ? ["WORKBUDDY_AI_APP_EXECUTABLE"]
+      : variant === "cn"
+        ? ["WORKBUDDY_CN_APP_EXECUTABLE", "WORKBUDDY_APP_EXECUTABLE"]
+        : ["WORKBUDDY_APP_EXECUTABLE", "WORKBUDDY_CN_APP_EXECUTABLE", "WORKBUDDY_AI_APP_EXECUTABLE"]
+  for (const envKey of envKeys) {
+    const envExe = (env[envKey] ?? "").trim()
+    if (!envExe) continue
     if (platform === "win32") {
-      const resolved = resolveVersionedWindowsExecutable(envExe, probe, win32)
+      const resolved = resolveVersionedWindowsExecutable(envExe, probe, win32, variant)
       if (resolved) pushIfExists(resolved)
     }
     pushIfExists(envExe)
   }
 
-  // 2. macOS app bundles (domestic + international)
+  // 2. macOS app bundles (strictly separated per variant)
   if (platform === "darwin") {
     const appRoots = ["/Applications", join(home, "Applications")]
-    const bundleNames = ["WorkBuddy.app", "WorkBuddy AI.app", "WorkBuddyAI.app"]
+    const bundleSpecs =
+      variant === "ai"
+        ? [
+            { bundle: "WorkBuddy AI.app", exes: ["WorkBuddy AI", "WorkBuddyAI"] },
+            { bundle: "WorkBuddyAI.app", exes: ["WorkBuddyAI", "WorkBuddy AI"] },
+          ]
+        : variant === "cn"
+          ? [{ bundle: "WorkBuddy.app", exes: ["WorkBuddy"] }]
+          : [
+              { bundle: "WorkBuddy.app", exes: ["WorkBuddy"] },
+              { bundle: "WorkBuddy AI.app", exes: ["WorkBuddy AI", "WorkBuddyAI"] },
+              { bundle: "WorkBuddyAI.app", exes: ["WorkBuddyAI", "WorkBuddy AI"] },
+            ]
     for (const root of appRoots) {
-      for (const bundle of bundleNames) {
-        const bundlePath = join(root, bundle)
+      for (const spec of bundleSpecs) {
+        const bundlePath = join(root, spec.bundle)
         const fromPlist = readMacBundleExecutable(bundlePath, exists, readFile)
         if (fromPlist) pushIfExists(fromPlist)
-        pushIfExists(join(bundlePath, "Contents", "MacOS", "WorkBuddy"))
-        pushIfExists(join(bundlePath, "Contents", "MacOS", "WorkBuddy AI"))
-        pushIfExists(join(bundlePath, "Contents", "MacOS", "WorkBuddyAI"))
+        for (const exeName of spec.exes) {
+          pushIfExists(join(bundlePath, "Contents", "MacOS", exeName))
+        }
       }
     }
     return out
@@ -376,25 +399,29 @@ export async function discoverAppExecutables(options = {}) {
 
   // 3. Windows native discovery (localappdata + Program Files + Uninstall registry + 5.12.x versioned layout)
   if (platform === "win32") {
+    const names = executableNamesForVariant(variant)
+    const subdirs = windowsSubdirsForVariant(variant)
+    const pfDirs = variant === "ai" ? ["WorkBuddyAI"] : variant === "cn" ? ["WorkBuddy"] : ["WorkBuddy", "WorkBuddyAI"]
     const flat = []
     const localAppData = (env["LOCALAPPDATA"] ?? "").trim() || win32.join(home, "AppData", "Local")
-    for (const sub of WINDOWS_APP_SUBDIRECTORIES) {
-      for (const name of APP_EXECUTABLE_NAMES) {
+    for (const sub of subdirs) {
+      for (const name of names) {
         flat.push(win32.join(localAppData, ...sub, name))
       }
     }
     for (const envKey of ["ProgramFiles", "ProgramFiles(x86)"]) {
       const pf = (env[envKey] ?? "").trim()
       if (!pf) continue
-      for (const dir of ["WorkBuddy", "WorkBuddyAI"]) {
-        for (const name of APP_EXECUTABLE_NAMES) {
+      for (const dir of pfDirs) {
+        for (const name of names) {
           flat.push(win32.join(pf, dir, name))
         }
       }
     }
 
     const pushWin = (candidate) => {
-      const resolved = resolveVersionedWindowsExecutable(candidate, probe, win32)
+      if (!matchesExecutableVariant(candidate, variant)) return
+      const resolved = resolveVersionedWindowsExecutable(candidate, probe, win32, variant)
       if (resolved && resolved !== candidate) pushIfExists(resolved)
       pushIfExists(candidate)
     }
@@ -422,8 +449,8 @@ export async function discoverAppExecutables(options = {}) {
 
   // 4. WSL host candidates (Windows desktop installed on host drives)
   if (host.kind === "wsl") {
-    for (const candidate of host.appExecutableCandidates()) {
-      pushIfExists(candidate)
+    for (const candidate of host.appExecutableCandidates(variant)) {
+      if (matchesExecutableVariant(candidate, variant)) pushIfExists(candidate)
     }
   }
 
@@ -437,6 +464,7 @@ export function desktopAuthFileCandidates(authID, options = {}) {
   const env = options.env ?? process.env
   const home = options.home ?? homedir()
   const host = options.host ?? resolveHostEnvironment({ platform, env })
+  const variant = normalizeVariant(options.variant ?? (authID === "workbuddy-desktop-ai" ? "ai" : "cn"))
   const fileName = `${authID}.info`
   const out = []
   const seen = new Set()
@@ -448,8 +476,9 @@ export function desktopAuthFileCandidates(authID, options = {}) {
     out.push(p)
   }
 
-  // Optional explicit override
-  const envFile = (env["WORKBUDDY_AUTH_FILE"] ?? "").trim()
+  // Optional explicit override (strictly separated per variant)
+  const envFileKey = variant === "ai" ? "WORKBUDDY_AI_AUTH_FILE" : "WORKBUDDY_AUTH_FILE"
+  const envFile = (env[envFileKey] ?? "").trim()
   if (envFile) add(envFile)
 
   // WorkBuddy 5.13.0+ live auth directory (~/.workbuddy/auth/<authID>.info)
@@ -477,44 +506,56 @@ export function desktopAuthFileCandidates(authID, options = {}) {
   return out
 }
 
-// ---- Cached secret resolution + record decryption ----
+// ---- Per-variant cached secret resolution + record decryption ----
 
-let cachedSecret
-let cachedKey
-let lastFailedAt = 0
+const secretCaches = new Map()
 
-export function clearDesktopSecretCache() {
-  cachedSecret = undefined
-  cachedKey = undefined
-  lastFailedAt = 0
+function cacheEntryFor(variant) {
+  const key = normalizeVariant(variant)
+  let entry = secretCaches.get(key)
+  if (!entry) {
+    entry = { secret: undefined, key: undefined, lastFailedAt: 0 }
+    secretCaches.set(key, entry)
+  }
+  return entry
+}
+
+export function clearDesktopSecretCache(variant) {
+  if (variant === undefined) {
+    secretCaches.clear()
+    return
+  }
+  secretCaches.delete(normalizeVariant(variant))
 }
 
 export async function resolveDesktopSecret(options = {}) {
   const now = options.now ?? Date.now
   const force = options.force === true
+  const variant = normalizeVariant(options.variant)
   const useCache = !options.executables && !options.extract && !options.platform && !options.env && !options.home
+  const cache = cacheEntryFor(variant)
 
   if (useCache && !force) {
-    if (cachedSecret) return cachedSecret
-    if (lastFailedAt > 0 && now() - lastFailedAt < FAILED_SECRET_CACHE_TTL_MS) return undefined
+    if (cache.secret) return cache.secret
+    if (cache.lastFailedAt > 0 && now() - cache.lastFailedAt < FAILED_SECRET_CACHE_TTL_MS) return undefined
   }
 
-  const executables = options.executables ?? (await discoverAppExecutables(options))
+  const executables = options.executables ?? (await discoverAppExecutables({ ...options, variant }))
   const extract = options.extract ?? ((exe) => extractKeyFromElectron(exe, options))
 
   for (const exe of executables) {
     const secret = await extract(exe)
     if (secret) {
       if (useCache) {
-        cachedSecret = secret
-        cachedKey = deriveAtRestKey(secret)
-        lastFailedAt = 0
+        cache.secret = secret
+        cache.key = deriveAtRestKey(secret)
+        cache.lastFailedAt = 0
       }
       return secret
     }
   }
 
-  if (useCache) lastFailedAt = now()
+  if (useCache) cache.lastFailedAt = now()
   return undefined
 }
 
@@ -532,46 +573,71 @@ function decryptSection(section, key) {
   return { ok: true, value: out, keyMismatch: false }
 }
 
+function decryptRecordWithKey(record, key) {
+  const authRes = decryptSection(record.auth, key)
+  if (!authRes.ok) return { ok: false, reason: authRes.reason, keyMismatch: authRes.keyMismatch }
+
+  const accountRes = decryptSection(record.account, key)
+  if (!accountRes.ok) return { ok: false, reason: accountRes.reason, keyMismatch: accountRes.keyMismatch }
+
+  return {
+    ok: true,
+    record: {
+      ...record,
+      ...(record.auth ? { auth: authRes.value } : {}),
+      ...(record.account ? { account: accountRes.value } : {}),
+    },
+    keyMismatch: false,
+  }
+}
+
 /**
  * Decrypts any `{ $wbEncrypted: 1, envelope }` fields inside a WorkBuddy desktop `.info` JSON object.
- * Returns `{ ok: true, record }` on success (or when already plaintext),
- * or `{ ok: false, reason }` if sealed and decryption failed.
+ * Caches secrets strictly per variant (`cn` vs `ai`) and tries all discovered executables on key mismatch.
  */
 export async function decryptAuthRecord(record, options = {}) {
   if (!record || typeof record !== "object") return { ok: false, reason: "invalid-record" }
   if (!hasEncryptedFields(record)) return { ok: true, record }
 
+  const variant = normalizeVariant(options.variant)
+  const useCache = !options.executables && !options.extract && !options.platform && !options.env && !options.home
+
   const attempt = async (force) => {
-    const secret = options.secret ?? (await resolveDesktopSecret({ ...options, force }))
+    const secret = options.secret ?? (await resolveDesktopSecret({ ...options, variant, force }))
     if (!secret) return { ok: false, reason: "secret-unavailable", keyMismatch: false }
-    const key = options.secret ? deriveAtRestKey(secret) : cachedKey ?? deriveAtRestKey(secret)
-
-    const authRes = decryptSection(record.auth, key)
-    if (!authRes.ok) return { ok: false, reason: authRes.reason, keyMismatch: authRes.keyMismatch }
-
-    const accountRes = decryptSection(record.account, key)
-    if (!accountRes.ok) return { ok: false, reason: accountRes.reason, keyMismatch: accountRes.keyMismatch }
-
-    return {
-      ok: true,
-      record: {
-        ...record,
-        ...(record.auth ? { auth: authRes.value } : {}),
-        ...(record.account ? { account: accountRes.value } : {}),
-      },
-      keyMismatch: false,
-    }
+    const key = options.secret
+      ? deriveAtRestKey(secret)
+      : (useCache ? cacheEntryFor(variant).key : undefined) ?? deriveAtRestKey(secret)
+    return decryptRecordWithKey(record, key)
   }
 
   const first = await attempt(false)
   if (first.ok) return { ok: true, record: first.record }
 
-  // If the desktop app rotated its at-rest key, clear cache and retry once.
+  // If the desktop app rotated its key or multiple installations exist for this variant,
+  // clear this variant's cache and probe every discovered executable for this variant.
   if (first.keyMismatch && !options.secret) {
-    clearDesktopSecretCache()
-    const second = await attempt(true)
-    if (second.ok) return { ok: true, record: second.record }
-    return { ok: false, reason: second.reason }
+    if (useCache) clearDesktopSecretCache(variant)
+    const executables = options.executables ?? (await discoverAppExecutables({ ...options, variant }))
+    const extract = options.extract ?? ((exe) => extractKeyFromElectron(exe, options))
+    let lastReason = first.reason
+    for (const exe of executables) {
+      const secret = await extract(exe)
+      if (!secret) continue
+      const key = deriveAtRestKey(secret)
+      const res = decryptRecordWithKey(record, key)
+      if (res.ok) {
+        if (useCache) {
+          const cache = cacheEntryFor(variant)
+          cache.secret = secret
+          cache.key = key
+          cache.lastFailedAt = 0
+        }
+        return { ok: true, record: res.record }
+      }
+      lastReason = res.reason
+    }
+    return { ok: false, reason: lastReason }
   }
 
   return { ok: false, reason: first.reason }

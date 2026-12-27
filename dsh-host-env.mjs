@@ -36,17 +36,75 @@ export const existsSyncNoAsar = createNativeExistsSync()
 
 // ---- host-environment (Windows versioned installs + WSL interop) --------
 
-export const APP_EXECUTABLE_NAMES = ["WorkBuddy.exe", "WorkBuddyAI.exe"]
+export const CN_APP_EXECUTABLE_NAMES = ["WorkBuddy.exe"]
+export const AI_APP_EXECUTABLE_NAMES = ["WorkBuddyAI.exe"]
+export const APP_EXECUTABLE_NAMES = [...CN_APP_EXECUTABLE_NAMES, ...AI_APP_EXECUTABLE_NAMES]
+
+export const CN_VERSIONED_EXECUTABLE_NAMES = ["WorkBuddy-app.exe", "WorkBuddy.exe"]
+export const AI_VERSIONED_EXECUTABLE_NAMES = ["WorkBuddyAI-app.exe", "WorkBuddyAI.exe"]
 export const VERSIONED_EXECUTABLE_NAMES = ["WorkBuddy-app.exe", "WorkBuddyAI-app.exe", ...APP_EXECUTABLE_NAMES]
 
-export const WINDOWS_APP_SUBDIRECTORIES = [
+export const CN_WINDOWS_APP_SUBDIRECTORIES = [
   ["Programs", "WorkBuddy"],
   ["WorkBuddy"],
+]
+export const AI_WINDOWS_APP_SUBDIRECTORIES = [
   ["Programs", "WorkBuddyAI"],
   ["WorkBuddyAI"],
 ]
+export const WINDOWS_APP_SUBDIRECTORIES = [
+  ...CN_WINDOWS_APP_SUBDIRECTORIES,
+  ...AI_WINDOWS_APP_SUBDIRECTORIES,
+]
 
-export function resolveVersionedWindowsExecutable(executable, probe, flavor = win32) {
+export function normalizeVariant(variant) {
+  const v = String(variant ?? "").trim().toLowerCase()
+  if (v === "ai" || v === "workbuddy-ai" || v === "workbuddy-desktop-ai") return "ai"
+  if (v === "cn" || v === "workbuddy" || v === "workbuddy-desktop") return "cn"
+  return "any"
+}
+
+export function executableNamesForVariant(variant) {
+  const v = normalizeVariant(variant)
+  if (v === "ai") return AI_APP_EXECUTABLE_NAMES
+  if (v === "cn") return CN_APP_EXECUTABLE_NAMES
+  return APP_EXECUTABLE_NAMES
+}
+
+export function versionedExecutableNamesForVariant(variant) {
+  const v = normalizeVariant(variant)
+  if (v === "ai") return AI_VERSIONED_EXECUTABLE_NAMES
+  if (v === "cn") return CN_VERSIONED_EXECUTABLE_NAMES
+  return VERSIONED_EXECUTABLE_NAMES
+}
+
+export function windowsSubdirsForVariant(variant) {
+  const v = normalizeVariant(variant)
+  if (v === "ai") return AI_WINDOWS_APP_SUBDIRECTORIES
+  if (v === "cn") return CN_WINDOWS_APP_SUBDIRECTORIES
+  return WINDOWS_APP_SUBDIRECTORIES
+}
+
+const AI_BASENAMES = new Set(["workbuddyai.exe", "workbuddyai-app.exe", "workbuddyai", "workbuddy ai"])
+const CN_BASENAMES = new Set(["workbuddy.exe", "workbuddy-app.exe", "workbuddy"])
+
+export function matchesExecutableVariant(candidatePath, variant) {
+  const v = normalizeVariant(variant)
+  if (v === "any") return true
+  const raw = String(candidatePath ?? "").trim()
+  if (!raw) return false
+  const parts = raw.split(/[\\/]+/u).filter(Boolean).map((p) => p.toLowerCase())
+  if (parts.length === 0) return false
+  const base = parts[parts.length - 1]
+  const inAiBundle = parts.some((p) => p === "workbuddy ai.app" || p === "workbuddyai.app")
+  if (v === "ai") {
+    return inAiBundle || AI_BASENAMES.has(base)
+  }
+  return !inAiBundle && CN_BASENAMES.has(base)
+}
+
+export function resolveVersionedWindowsExecutable(executable, probe, flavor = win32, variant = "any") {
+  const names = versionedExecutableNamesForVariant(variant)
   const install = flavor.dirname(executable)
   if (probe.exists(flavor.join(install, "resources", "app.asar"))) return executable
   const versionsDir = flavor.join(install, "versions")
@@ -56,7 +114,7 @@ export function resolveVersionedWindowsExecutable(executable, probe, flavor = wi
   if (record !== undefined) {
     const version = record.split(/\r?\n/u)[3]?.trim()
     if (version !== undefined && /^\d[\w.\-+]*$/u.test(version)) {
-      for (const name of VERSIONED_EXECUTABLE_NAMES) {
+      for (const name of names) {
         const candidate = flavor.join(versionsDir, version, name)
         if (probe.exists(candidate)) return candidate
       }
@@ -72,7 +130,7 @@ export function resolveVersionedWindowsExecutable(executable, probe, flavor = wi
       const parsed = JSON.parse(layout)
       if (typeof parsed?.version !== "string" || typeof parsed?.executable !== "string") continue
       const name = win32.basename(parsed.executable)
-      if (!VERSIONED_EXECUTABLE_NAMES.some((allowed) => allowed.toLowerCase() === name.toLowerCase())) continue
+      if (!names.some((allowed) => allowed.toLowerCase() === name.toLowerCase())) continue
       const candidate = flavor.join(versionsDir, parsed.version, name)
       if (probe.exists(candidate)) return candidate
     } catch {
@@ -85,7 +143,7 @@ export function resolveVersionedWindowsExecutable(executable, probe, flavor = wi
     if (entry.startsWith(".")) continue
     const appAsar = flavor.join(versionsDir, entry, "resources", "app.asar")
     if (!probe.exists(appAsar)) continue
-    for (const name of VERSIONED_EXECUTABLE_NAMES) {
+    for (const name of names) {
       const candidate = flavor.join(versionsDir, entry, name)
       if (probe.exists(candidate)) return candidate
     }
@@ -154,7 +212,7 @@ export function windowsUserHomes(mounts, readDir) {
 export function createWslHostEnvironment(input) {
   const { env, driveMounts, userHomes, probe } = input
   const distro = (env["WSL_DISTRO_NAME"] ?? "").trim()
-  let cachedExecutableCandidates
+  const cachedByVariant = new Map()
   return {
     kind: "wsl",
     desktopAuthDirs() {
@@ -167,32 +225,38 @@ export function createWslHostEnvironment(input) {
       }
       return dirs
     },
-    appExecutableCandidates() {
-      if (cachedExecutableCandidates !== undefined) return cachedExecutableCandidates
+    appExecutableCandidates(variant = "any") {
+      const v = normalizeVariant(variant)
+      if (cachedByVariant.has(v)) return cachedByVariant.get(v)
+      const names = executableNamesForVariant(v)
+      const subdirs = windowsSubdirsForVariant(v)
+      const pfDirs = v === "ai" ? ["WorkBuddyAI"] : v === "cn" ? ["WorkBuddy"] : ["WorkBuddy", "WorkBuddyAI"]
       const flat = []
       for (const { mount } of driveMounts) {
         for (const programFiles of ["Program Files", "Program Files (x86)"]) {
-          for (const name of APP_EXECUTABLE_NAMES) {
-            flat.push(posix.join(mount, programFiles, "WorkBuddy", name))
-            flat.push(posix.join(mount, programFiles, "WorkBuddyAI", name))
+          for (const dir of pfDirs) {
+            for (const name of names) {
+              flat.push(posix.join(mount, programFiles, dir, name))
+            }
           }
         }
       }
       for (const home of userHomes) {
         const local = posix.join(home, "AppData", "Local")
-        for (const subdirectory of WINDOWS_APP_SUBDIRECTORIES) {
-          for (const name of APP_EXECUTABLE_NAMES) flat.push(posix.join(local, ...subdirectory, name))
+        for (const subdirectory of subdirs) {
+          for (const name of names) flat.push(posix.join(local, ...subdirectory, name))
         }
       }
       const versioned = []
       if (probe !== undefined) {
         for (const candidate of flat) {
-          const real = resolveVersionedWindowsExecutable(candidate, probe, posix)
+          const real = resolveVersionedWindowsExecutable(candidate, probe, posix, v)
           if (real !== undefined && real !== candidate && !versioned.includes(real)) versioned.push(real)
         }
       }
-      cachedExecutableCandidates = [...versioned, ...flat]
-      return cachedExecutableCandidates
+      const result = [...versioned, ...flat].filter((c) => matchesExecutableVariant(c, v))
+      cachedByVariant.set(v, result)
+      return result
     },
     sdkDirFromExecutable(executable) {
       return posix.join(posix.dirname(executable), "resources", "app.asar.unpacked", "native", "turing-sdk")

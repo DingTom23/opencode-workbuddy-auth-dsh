@@ -11,13 +11,40 @@ import { homedir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { discoverAppExecutables } from "./dsh-at-rest.mjs"
-import { existsSyncNoAsar, resolveHostEnvironment } from "./dsh-host-env.mjs"
+import { existsSyncNoAsar, normalizeVariant, resolveHostEnvironment } from "./dsh-host-env.mjs"
 
 export const WORKBUDDY_TURING_SDK_DIR_ENV = "WORKBUDDY_TURING_SDK_DIR"
+export const WORKBUDDY_AI_TURING_SDK_DIR_ENV = "WORKBUDDY_AI_TURING_SDK_DIR"
 export const WORKBUDDY_DEVICE_SDK_ENABLED_ENV = "WORKBUDDY_DEVICE_SDK_ENABLED"
+export const WORKBUDDY_AI_DEVICE_SDK_ENABLED_ENV = "WORKBUDDY_AI_DEVICE_SDK_ENABLED"
 export const TURING_CHANNEL_ID = "109144"
 export const TURING_PRODUCT_NAME = "WorkBuddy"
 export const TURING_PRODUCT_VERSION = "5.13.2"
+export const TURING_AI_CHANNEL_ID = "109144"
+export const TURING_AI_PRODUCT_NAME = "WorkBuddyAI"
+export const TURING_AI_PRODUCT_VERSION = "5.12.5"
+
+export function turingConfigForVariant(variant, env = process.env) {
+  const v = normalizeVariant(variant)
+  if (v === "ai") {
+    return {
+      variant: "ai",
+      sdkDirEnv: WORKBUDDY_AI_TURING_SDK_DIR_ENV,
+      enabledEnv: WORKBUDDY_AI_DEVICE_SDK_ENABLED_ENV,
+      channelId: (env["WORKBUDDY_AI_TURING_CHANNEL_ID"] ?? "").trim() || TURING_AI_CHANNEL_ID,
+      productName: (env["WORKBUDDY_AI_TURING_PRODUCT_NAME"] ?? "").trim() || TURING_AI_PRODUCT_NAME,
+      productVersion: (env["WORKBUDDY_AI_TURING_PRODUCT_VERSION"] ?? "").trim() || TURING_AI_PRODUCT_VERSION,
+    }
+  }
+  return {
+    variant: v,
+    sdkDirEnv: WORKBUDDY_TURING_SDK_DIR_ENV,
+    enabledEnv: WORKBUDDY_DEVICE_SDK_ENABLED_ENV,
+    channelId: (env["WORKBUDDY_TURING_CHANNEL_ID"] ?? "").trim() || TURING_CHANNEL_ID,
+    productName: (env["WORKBUDDY_TURING_PRODUCT_NAME"] ?? "").trim() || TURING_PRODUCT_NAME,
+    productVersion: (env["WORKBUDDY_TURING_PRODUCT_VERSION"] ?? "").trim() || TURING_PRODUCT_VERSION,
+  }
+}
 
 export const TURING_TOKEN_TTL_MS = 10 * 60_000
 export const TURING_STALE_GRACE_MS = 24 * 60 * 60_000
@@ -98,31 +125,37 @@ export async function discoverTuringSdkDir(options = {}) {
   const env = options.env ?? process.env
   const exists = options.exists ?? existsSyncNoAsar
   const host = options.host ?? resolveHostEnvironment({ platform, env })
+  const variant = normalizeVariant(options.variant)
+  const cfg = turingConfigForVariant(variant, env)
+  const label = variant === "ai" ? "WorkBuddy AI" : "WorkBuddy"
 
-  // 1. Explicit env override (never silently falls back if user explicitly pointed it somewhere)
-  const envDir = (env[WORKBUDDY_TURING_SDK_DIR_ENV] ?? "").trim()
+  // 1. Explicit env override (strictly per variant; never cross-borrows)
+  const envDir = (env[cfg.sdkDirEnv] ?? "").trim()
   if (envDir) {
     const resolved = resolve(envDir)
     return isDirValidSdk(resolved, exists)
-      ? { found: true, sdkDir: resolved, source: "env" }
-      : { found: false, sdkDir: resolved, source: "env", reason: "turing_sdk.node not found in WORKBUDDY_TURING_SDK_DIR" }
+      ? { found: true, sdkDir: resolved, source: "env", variant }
+      : { found: false, sdkDir: resolved, source: "env", variant, reason: `turing_sdk.node not found in ${cfg.sdkDirEnv}` }
   }
 
-  // 2. Derive from discovered desktop executables (domestic + international, Windows/WSL/macOS)
-  const executables = options.executables ?? (await discoverAppExecutables({ platform, env, home: options.home ?? homedir(), exists, host }))
+  // 2. Derive from discovered desktop executables for this variant only
+  const executables =
+    options.executables ??
+    (await discoverAppExecutables({ platform, env, home: options.home ?? homedir(), exists, host, variant }))
   for (const exe of executables) {
     const candidate = sdkDirFromExecutable(exe, platform, host)
     if (candidate && isDirValidSdk(candidate, exists)) {
-      return { found: true, sdkDir: candidate, source: "desktop", executable: exe }
+      return { found: true, sdkDir: candidate, source: "desktop", executable: exe, variant }
     }
   }
 
-  return { found: false, source: "none", reason: "WorkBuddy desktop Turing SDK not found" }
+  return { found: false, source: "none", variant, reason: `${label} desktop Turing SDK not found` }
 }
 
 export function buildWorkerEnv(sdkDir, options = {}) {
   const baseEnv = options.env ?? process.env
   const host = options.host ?? resolveHostEnvironment({ platform: options.platform, env: baseEnv })
+  const cfg = turingConfigForVariant(options.variant, baseEnv)
   const out = {}
 
   for (const key of ENV_WHITELIST_KEYS) {
@@ -131,9 +164,9 @@ export function buildWorkerEnv(sdkDir, options = {}) {
 
   const effectiveSdkDir = host.kind === "wsl" ? host.windowsPathOf(sdkDir) ?? sdkDir : sdkDir
   out.TURING_SDK_DIR = effectiveSdkDir
-  out.TURING_CHANNEL_ID = options.channelId ?? TURING_CHANNEL_ID
-  out.TURING_PRODUCT_NAME = options.productName ?? TURING_PRODUCT_NAME
-  out.TURING_PRODUCT_VERSION = options.productVersion ?? TURING_PRODUCT_VERSION
+  out.TURING_CHANNEL_ID = options.channelId ?? cfg.channelId
+  out.TURING_PRODUCT_NAME = options.productName ?? cfg.productName
+  out.TURING_PRODUCT_VERSION = options.productVersion ?? cfg.productVersion
   out.TURING_KEYCHAIN_STORAGE = "0"
 
   if (options.useElectronRuntime) {
@@ -397,9 +430,21 @@ export function createTuringSdk(options = {}) {
   }
 }
 
-export function isDeviceSdkEnvEnabled(env = process.env) {
-  const raw = (env[WORKBUDDY_DEVICE_SDK_ENABLED_ENV] ?? "").trim().toLowerCase()
+function parseBoolEnv(rawValue) {
+  const raw = String(rawValue ?? "").trim().toLowerCase()
   if (raw === "0" || raw === "false" || raw === "off" || raw === "no") return false
   if (raw === "1" || raw === "true" || raw === "on" || raw === "yes") return true
   return undefined
+}
+
+export function isDeviceSdkEnvEnabled(env = process.env, variant = "any") {
+  const v = normalizeVariant(variant)
+  if (v === "ai") {
+    const specific = parseBoolEnv(env[WORKBUDDY_AI_DEVICE_SDK_ENABLED_ENV])
+    if (specific !== undefined) return specific
+  } else if (v === "cn") {
+    const specific = parseBoolEnv(env["WORKBUDDY_CN_DEVICE_SDK_ENABLED"])
+    if (specific !== undefined) return specific
+  }
+  return parseBoolEnv(env[WORKBUDDY_DEVICE_SDK_ENABLED_ENV])
 }
