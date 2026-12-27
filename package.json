@@ -1,0 +1,36 @@
+{
+  "name": "@magpie-community/opencode-workbuddy-auth",
+  "version": "0.2.91-dsh.2",
+  "description": "WorkBuddy and WorkBuddy AI provider plugins for OpenCode & Magpie (stitched with dsh-connect-workbuddy Turing SDK X-Device-Token + 5.6+/5.13.0+ at-rest decryption)",
+  "type": "module",
+  "main": "./opencode.mjs",
+  "exports": {
+    ".": "./opencode2.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "opencode.mjs",
+    "opencode2.mjs",
+    "README.md",
+    "LICENSE",
+    "dsh-host-env.mjs",
+    "dsh-at-rest.mjs",
+    "dsh-turing-sdk.mjs",
+    "native/turing-sdk/worker.cjs"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "workbuddy",
+    "codebuddy"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DingTom23/opencode-workbuddy-auth-dsh.git"
+  },
+  "homepage": "https://github.com/DingTom23/opencode-workbuddy-auth-dsh#readme",
+  "bugs": {
+    "url": "https://github.com/DingTom23/opencode-workbuddy-auth-dsh/issues"
+  }
+}
