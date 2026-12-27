@@ -1,6 +1,6 @@
 # @magpie-community/opencode-workbuddy-auth
 
-> **DSH Stability Edition (`0.2.91-dsh.3`)** — Maintained fork stitching stability modules from [`dingminhua/dsh-connect-workbuddy`](https://github.com/dingminhua/dsh-connect-workbuddy) (MIT) into [`magpie-community/plugins` (`packages/workbuddy`)](https://github.com/magpie-community/plugins/tree/main/packages/workbuddy) (MIT). Adds strictly isolated per-build (`workbuddy` vs `workbuddy-ai`) local Turing Shield SDK `X-Device-Token` (chat & check-in), WorkBuddy 5.6+/5.12.x/5.13.0+ encrypted desktop auth decryption with per-variant key caching, and strict desktop read-only isolation. See [DSH Stability Edition](#dsh-stability-edition-0291-dsh3) below.
+> **DSH Stability Edition (`0.2.91-dsh.4`)** — Maintained fork stitching stability modules from [`dingminhua/dsh-connect-workbuddy`](https://github.com/dingminhua/dsh-connect-workbuddy) (MIT) into [`magpie-community/plugins` (`packages/workbuddy`)](https://github.com/magpie-community/plugins/tree/main/packages/workbuddy) (MIT). Adds strictly isolated per-build (`workbuddy` vs `workbuddy-ai`) local Turing Shield SDK `X-Device-Token` (chat & check-in, aligned with official `109144`/`domestic` and `400111`/`overseas`/`turingfraud.net` configs), WorkBuddy 5.6+/5.12.x/5.13.0+ encrypted desktop auth decryption with per-variant key caching, and strict desktop read-only isolation. See [DSH Stability Edition](#dsh-stability-edition-0291-dsh4) below.
 
 Signs in to the plans of WorkBuddy, Tencent's desktop agent from CodeBuddy.
 It has one provider for each of WorkBuddy's two builds:
@@ -958,13 +958,16 @@ gives it no recheck, and a manual refresh reads the kept one (tracked in
 
 ---
 
-## DSH Stability Edition (`0.2.91-dsh.3`)
+## DSH Stability Edition (`0.2.91-dsh.4`)
 
 This build stitches key stability modules from [`dingminhua/dsh-connect-workbuddy`](https://github.com/dingminhua/dsh-connect-workbuddy) (MIT) into `@magpie-community/opencode-workbuddy-auth`, with **strict separation** between **WorkBuddy (国内版 `workbuddy`)** and **WorkBuddy AI (国际版 `workbuddy-ai`)**:
 
 1. **Real `X-Device-Token` via Local Turing Shield SDK (`dsh-turing-sdk.mjs` + `native/turing-sdk/worker.cjs`)**
-   - Discovers each build's desktop app **strictly separately** (`WorkBuddy.exe`/`WorkBuddy-app.exe`/`WorkBuddy.app` for `workbuddy`; `WorkBuddyAI.exe`/`WorkBuddyAI-app.exe`/`WorkBuddy AI.app` for `workbuddy-ai`). `workbuddy-ai` never borrows the China build's desktop executable or Turing SDK.
-   - Maintains separate Turing SDK instances and worker metadata per build (`WorkBuddy` / `5.13.2` for CN; `WorkBuddyAI` / `5.12.5` for AI), overridable via `WORKBUDDY_TURING_*` and `WORKBUDDY_AI_TURING_*` env vars.
+   - Discovers each build's desktop app **strictly separately** (`WorkBuddy.exe`/`WorkBuddy-app.exe`/`WorkBuddy.app` for `workbuddy`; `WorkBuddyAI.exe`/`WorkBuddyAI-app.exe`/`WorkBuddy AI.app` for `workbuddy-ai`), and verifies `build/Release/turing-sdk-variant.json` (`domestic` vs `overseas`). `workbuddy-ai` never borrows the China build's desktop executable or Turing SDK.
+   - Uses each build's exact official Turing Shield SDK configuration:
+     - **CN (`workbuddy`)**: `channelId: 109144`, `productName: "WorkBuddy"`, `productVersion: "5.13.2"`, `variant: "domestic"`
+     - **AI (`workbuddy-ai`)**: `channelId: 400111`, `productName: "workbuddy-ai"`, `productVersion: "5.13.4"`, `variant: "overseas"`, `tmfServerUrl: "https://www.turingfraud.net"` (passed on macOS 5-arg `configure`)
+     - All overridable via `WORKBUDDY_TURING_*` and `WORKBUDDY_AI_TURING_*` env vars.
    - Runs `turing_sdk.node` inside an isolated worker subprocess with 10-minute TTL caching, 24-hour stale grace period, 30-second retry backoff, and singleflight deduplication.
    - Attaches `X-Device-Token` to both **chat** and **daily check-in** requests when enabled; silently omits `X-Device-Token` if that build's desktop app is not installed (never fabricates fake tokens).
    - Controlled by the Magpie provider switch **Send real X-Device-Token (Turing SDK)** (default: ON) or env vars `WORKBUDDY_DEVICE_SDK_ENABLED` / `WORKBUDDY_AI_DEVICE_SDK_ENABLED` and `WORKBUDDY_TURING_SDK_DIR` / `WORKBUDDY_AI_TURING_SDK_DIR`.

@@ -16,8 +16,13 @@ import {
   resolveVersionedWindowsExecutable,
 } from "../dsh-host-env.mjs"
 import {
+  TURING_AI_CHANNEL_ID,
   TURING_AI_PRODUCT_NAME,
+  TURING_AI_PRODUCT_VERSION,
+  TURING_AI_TMF_SERVER_URL,
+  TURING_CHANNEL_ID,
   TURING_PRODUCT_NAME,
+  TURING_PRODUCT_VERSION,
   buildWorkerEnv,
   discoverTuringSdkDir,
   isDeviceSdkEnvEnabled,
@@ -241,15 +246,60 @@ describe("DSH CN / AI strict separation", () => {
 
     const cnCfg = turingConfigForVariant("cn", {})
     const aiCfg = turingConfigForVariant("ai", {})
+    assert.equal(cnCfg.channelId, TURING_CHANNEL_ID)
+    assert.equal(cnCfg.channelId, "109144")
     assert.equal(cnCfg.productName, TURING_PRODUCT_NAME)
+    assert.equal(cnCfg.productVersion, TURING_PRODUCT_VERSION)
+    assert.equal(cnCfg.expectedSdkVariant, "domestic")
+    assert.equal(cnCfg.tmfServerUrl, undefined)
+
+    assert.equal(aiCfg.channelId, TURING_AI_CHANNEL_ID)
+    assert.equal(aiCfg.channelId, "400111")
     assert.equal(aiCfg.productName, TURING_AI_PRODUCT_NAME)
+    assert.equal(aiCfg.productName, "workbuddy-ai")
+    assert.equal(aiCfg.productVersion, TURING_AI_PRODUCT_VERSION)
+    assert.equal(aiCfg.productVersion, "5.13.4")
+    assert.equal(aiCfg.expectedSdkVariant, "overseas")
+    assert.equal(aiCfg.tmfServerUrl, TURING_AI_TMF_SERVER_URL)
+    assert.equal(aiCfg.tmfServerUrl, "https://www.turingfraud.net")
 
     const cnEnv = buildWorkerEnv("/cn-sdk", { variant: "cn", env: {} })
     const aiEnv = buildWorkerEnv("/ai-sdk", { variant: "ai", env: {} })
+    assert.equal(cnEnv.TURING_CHANNEL_ID, "109144")
     assert.equal(cnEnv.TURING_PRODUCT_NAME, "WorkBuddy")
-    assert.equal(aiEnv.TURING_PRODUCT_NAME, "WorkBuddyAI")
     assert.equal(cnEnv.TURING_PRODUCT_VERSION, "5.13.2")
-    assert.equal(aiEnv.TURING_PRODUCT_VERSION, "5.12.5")
+    assert.equal(cnEnv.TURING_TMF_SERVER_URL, undefined)
+
+    assert.equal(aiEnv.TURING_CHANNEL_ID, "400111")
+    assert.equal(aiEnv.TURING_PRODUCT_NAME, "workbuddy-ai")
+    assert.equal(aiEnv.TURING_PRODUCT_VERSION, "5.13.4")
+    assert.equal(aiEnv.TURING_TMF_SERVER_URL, "https://www.turingfraud.net")
+
+    // turing-sdk-variant.json guard rejects mismatched domestic/overseas SDKs
+    const markerReadFile = (p) => {
+      if (p.startsWith(cnDir)) return JSON.stringify({ variant: "domestic" })
+      if (p.startsWith(aiDir)) return JSON.stringify({ variant: "overseas" })
+      throw new Error("missing")
+    }
+    const aiGivenDomestic = await discoverTuringSdkDir({
+      variant: "ai",
+      env: { WORKBUDDY_AI_TURING_SDK_DIR: cnDir },
+      exists: (p) => existing.has(p),
+      readFile: markerReadFile,
+    })
+    assert.equal(aiGivenDomestic.found, false)
+    assert.equal(aiGivenDomestic.sdkVariant, "domestic")
+    assert.match(aiGivenDomestic.reason, /variant mismatch/)
+
+    const cnGivenOverseas = await discoverTuringSdkDir({
+      variant: "cn",
+      env: { WORKBUDDY_TURING_SDK_DIR: aiDir },
+      exists: (p) => existing.has(p),
+      readFile: markerReadFile,
+    })
+    assert.equal(cnGivenOverseas.found, false)
+    assert.equal(cnGivenOverseas.sdkVariant, "overseas")
+    assert.match(cnGivenOverseas.reason, /variant mismatch/)
 
     assert.equal(isDeviceSdkEnvEnabled({ WORKBUDDY_DEVICE_SDK_ENABLED: "1", WORKBUDDY_AI_DEVICE_SDK_ENABLED: "0" }, "ai"), false)
     assert.equal(isDeviceSdkEnvEnabled({ WORKBUDDY_DEVICE_SDK_ENABLED: "1", WORKBUDDY_AI_DEVICE_SDK_ENABLED: "0" }, "cn"), true)

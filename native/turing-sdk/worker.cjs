@@ -96,16 +96,24 @@ if (!supported) {
 
 const channelId = Number.parseInt(process.env.TURING_CHANNEL_ID || '109144', 10)
 const productName = process.env.TURING_PRODUCT_NAME || 'WorkBuddy'
-const productVersion = process.env.TURING_PRODUCT_VERSION || '5.8.3'
-// configure 的第 4 参：桌面端 macOS 的原生 binding 校验它必须是 boolean，缺了
-// 直接报 "keychainStorageEnabled must be a boolean"；Windows 上多传一个参数对
-// 三参的老副本无害。所以永远传布尔，值由父进程经环境变量给。
+const productVersion = process.env.TURING_PRODUCT_VERSION || '5.13.2'
+// configure 的第 4 参（keychainStorageEnabled）和第 5 参（海外 macOS 的 tmfServerUrl）
+// 按官方 main/turing-sdk.js 签名透传：darwin 传 4/5 参，win32 传 3 参。
 const keychainStorageEnabled = /^(?:1|true)$/i.test((process.env.TURING_KEYCHAIN_STORAGE || '').trim())
+const tmfServerUrl = (process.env.TURING_TMF_SERVER_URL || '').trim() || undefined
 
 /** 取一次 token；SDK 的回调可能永不触发，所以外面还有一层 Promise.race。 */
 function fetchOnce() {
   try {
-    sdk.configure(channelId, productName, productVersion, keychainStorageEnabled)
+    if (process.platform === 'darwin') {
+      if (tmfServerUrl) {
+        sdk.configure(channelId, productName, productVersion, keychainStorageEnabled, tmfServerUrl)
+      } else {
+        sdk.configure(channelId, productName, productVersion, keychainStorageEnabled)
+      }
+    } else {
+      sdk.configure(channelId, productName, productVersion)
+    }
   } catch (error) {
     return Promise.reject(error)
   }

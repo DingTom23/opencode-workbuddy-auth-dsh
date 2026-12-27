@@ -20,29 +20,47 @@ export const WORKBUDDY_AI_DEVICE_SDK_ENABLED_ENV = "WORKBUDDY_AI_DEVICE_SDK_ENAB
 export const TURING_CHANNEL_ID = "109144"
 export const TURING_PRODUCT_NAME = "WorkBuddy"
 export const TURING_PRODUCT_VERSION = "5.13.2"
-export const TURING_AI_CHANNEL_ID = "109144"
-export const TURING_AI_PRODUCT_NAME = "WorkBuddyAI"
-export const TURING_AI_PRODUCT_VERSION = "5.12.5"
+export const TURING_AI_CHANNEL_ID = "400111"
+export const TURING_AI_PRODUCT_NAME = "workbuddy-ai"
+export const TURING_AI_PRODUCT_VERSION = "5.13.4"
+export const TURING_AI_TMF_SERVER_URL = "https://www.turingfraud.net"
 
 export function turingConfigForVariant(variant, env = process.env) {
   const v = normalizeVariant(variant)
   if (v === "ai") {
     return {
       variant: "ai",
+      expectedSdkVariant: "overseas",
       sdkDirEnv: WORKBUDDY_AI_TURING_SDK_DIR_ENV,
       enabledEnv: WORKBUDDY_AI_DEVICE_SDK_ENABLED_ENV,
       channelId: (env["WORKBUDDY_AI_TURING_CHANNEL_ID"] ?? "").trim() || TURING_AI_CHANNEL_ID,
       productName: (env["WORKBUDDY_AI_TURING_PRODUCT_NAME"] ?? "").trim() || TURING_AI_PRODUCT_NAME,
       productVersion: (env["WORKBUDDY_AI_TURING_PRODUCT_VERSION"] ?? "").trim() || TURING_AI_PRODUCT_VERSION,
+      tmfServerUrl:
+        (env["WORKBUDDY_AI_TURING_TMF_SERVER_URL"] ?? env["WORKBUDDY_TURING_TMF_SERVER_URL"] ?? "").trim() ||
+        TURING_AI_TMF_SERVER_URL,
     }
   }
   return {
     variant: v,
+    expectedSdkVariant: v === "cn" ? "domestic" : undefined,
     sdkDirEnv: WORKBUDDY_TURING_SDK_DIR_ENV,
     enabledEnv: WORKBUDDY_DEVICE_SDK_ENABLED_ENV,
     channelId: (env["WORKBUDDY_TURING_CHANNEL_ID"] ?? "").trim() || TURING_CHANNEL_ID,
     productName: (env["WORKBUDDY_TURING_PRODUCT_NAME"] ?? "").trim() || TURING_PRODUCT_NAME,
     productVersion: (env["WORKBUDDY_TURING_PRODUCT_VERSION"] ?? "").trim() || TURING_PRODUCT_VERSION,
+    tmfServerUrl: (env["WORKBUDDY_TURING_TMF_SERVER_URL"] ?? "").trim() || undefined,
+  }
+}
+
+export function readSdkVariantMarker(sdkDir, readFile = (p) => readFileSync(p, "utf8")) {
+  if (!sdkDir) return undefined
+  try {
+    const raw = readFile(join(sdkDir, "build", "Release", "turing-sdk-variant.json"))
+    const parsed = JSON.parse(raw)
+    return typeof parsed?.variant === "string" && parsed.variant.trim() ? parsed.variant.trim() : undefined
+  } catch {
+    return undefined
   }
 }
 
@@ -124,6 +142,7 @@ export async function discoverTuringSdkDir(options = {}) {
   const platform = options.platform ?? process.platform
   const env = options.env ?? process.env
   const exists = options.exists ?? existsSyncNoAsar
+  const readFile = options.readFile ?? ((p) => readFileSync(p, "utf8"))
   const host = options.host ?? resolveHostEnvironment({ platform, env })
   const variant = normalizeVariant(options.variant)
   const cfg = turingConfigForVariant(variant, env)
@@ -133,9 +152,21 @@ export async function discoverTuringSdkDir(options = {}) {
   const envDir = (env[cfg.sdkDirEnv] ?? "").trim()
   if (envDir) {
     const resolved = resolve(envDir)
-    return isDirValidSdk(resolved, exists)
-      ? { found: true, sdkDir: resolved, source: "env", variant }
-      : { found: false, sdkDir: resolved, source: "env", variant, reason: `turing_sdk.node not found in ${cfg.sdkDirEnv}` }
+    if (!isDirValidSdk(resolved, exists)) {
+      return { found: false, sdkDir: resolved, source: "env", variant, reason: `turing_sdk.node not found in ${cfg.sdkDirEnv}` }
+    }
+    const marker = readSdkVariantMarker(resolved, readFile)
+    if (cfg.expectedSdkVariant && marker && marker !== cfg.expectedSdkVariant) {
+      return {
+        found: false,
+        sdkDir: resolved,
+        source: "env",
+        variant,
+        sdkVariant: marker,
+        reason: `Turing SDK variant mismatch: built=${marker}, expected=${cfg.expectedSdkVariant}`,
+      }
+    }
+    return { found: true, sdkDir: resolved, source: "env", variant, ...(marker ? { sdkVariant: marker } : {}) }
   }
 
   // 2. Derive from discovered desktop executables for this variant only
@@ -144,8 +175,16 @@ export async function discoverTuringSdkDir(options = {}) {
     (await discoverAppExecutables({ platform, env, home: options.home ?? homedir(), exists, host, variant }))
   for (const exe of executables) {
     const candidate = sdkDirFromExecutable(exe, platform, host)
-    if (candidate && isDirValidSdk(candidate, exists)) {
-      return { found: true, sdkDir: candidate, source: "desktop", executable: exe, variant }
+    if (!candidate || !isDirValidSdk(candidate, exists)) continue
+    const marker = readSdkVariantMarker(candidate, readFile)
+    if (cfg.expectedSdkVariant && marker && marker !== cfg.expectedSdkVariant) continue
+    return {
+      found: true,
+      sdkDir: candidate,
+      source: "desktop",
+      executable: exe,
+      variant,
+      ...(marker ? { sdkVariant: marker } : {}),
     }
   }
 
@@ -163,11 +202,15 @@ export function buildWorkerEnv(sdkDir, options = {}) {
   }
 
   const effectiveSdkDir = host.kind === "wsl" ? host.windowsPathOf(sdkDir) ?? sdkDir : sdkDir
+  const tmfServerUrl = (options.tmfServerUrl ?? cfg.tmfServerUrl ?? "").trim()
   out.TURING_SDK_DIR = effectiveSdkDir
   out.TURING_CHANNEL_ID = options.channelId ?? cfg.channelId
   out.TURING_PRODUCT_NAME = options.productName ?? cfg.productName
   out.TURING_PRODUCT_VERSION = options.productVersion ?? cfg.productVersion
   out.TURING_KEYCHAIN_STORAGE = "0"
+  if (tmfServerUrl) {
+    out.TURING_TMF_SERVER_URL = tmfServerUrl
+  }
 
   if (options.useElectronRuntime) {
     out.ELECTRON_RUN_AS_NODE = "1"
@@ -180,6 +223,7 @@ export function buildWorkerEnv(sdkDir, options = {}) {
       "TURING_PRODUCT_NAME",
       "TURING_PRODUCT_VERSION",
       "TURING_KEYCHAIN_STORAGE",
+      ...(tmfServerUrl ? ["TURING_TMF_SERVER_URL"] : []),
       ...(options.useElectronRuntime ? ["ELECTRON_RUN_AS_NODE"] : []),
     ]
     Object.assign(out, host.crossBoundaryEnv(crossNames) ?? {})

@@ -67,8 +67,7 @@ function turingSdkFor(site) {
     const siteObj = typeof site === "object" && site?.id ? site : SITES[variant === "ai" ? "workbuddy-ai" : "workbuddy"]
     sdk = createTuringSdk({
       variant,
-      productName: siteObj?.electron?.name ?? (variant === "ai" ? "WorkBuddyAI" : "WorkBuddy"),
-      productVersion: siteObj ? appOf(siteObj) : undefined,
+      productName: siteObj?.appName ?? siteObj?.electron?.name ?? (variant === "ai" ? "workbuddy-ai" : "WorkBuddy"),
     })
     turingSdks.set(variant, sdk)
   }
