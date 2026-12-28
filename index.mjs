@@ -20,6 +20,218 @@ import { createTuringSdk, isDeviceSdkEnvEnabled } from "./dsh-turing-sdk.mjs"
 const DEVICE_SDK = "device_sdk"
 const REQUIRE_DEVICE_TOKEN = "require_device_token"
 const DESKTOP_READONLY = "desktop_readonly"
+const ALLOW_FREE_ALIAS = "allow_free_alias"
+
+// ---- served-model guard (adapted from wscffaa/magpie-workbuddy-turing, MIT) ----
+const SERVED_ALIASES = new Map([["hy4.1-flash-free", "hy4.1-flash"]])
+const SERVED_VIRTUAL_MODELS = new Set(["auto", "default-model", "fast-model", "balanced-model", "primary-model", "deep-model"])
+const SERVED_SCAN_MAX = 262144
+const SWAPPED_BLOCK_MS = 10 * 60_000
+const swappedBlocked = new Map()
+
+function isServedGuardEnabled(env = process.env) {
+  const v = parseBoolEnv(env["WORKBUDDY_SERVED_GUARD"])
+  return v !== false
+}
+
+function servedModelOf(v) {
+  if (!v || typeof v !== "object") return ""
+  if (typeof v.model === "string" && v.model) return v.model
+  if (typeof v.message?.model === "string" && v.message.model) return v.message.model
+  if (typeof v.response?.model === "string" && v.response.model) return v.response.model
+  return ""
+}
+
+function servedModelInSSE(text) {
+  for (const line of text.split("\n")) {
+    const m = /^data:\s?(.*)$/.exec(line.replace(/\r$/, ""))
+    if (!m || m[1] === "[DONE]") continue
+    try {
+      const model = servedModelOf(JSON.parse(m[1]))
+      if (model) return model
+    } catch {}
+  }
+  return ""
+}
+
+function modelSwapped(site, asked, served) {
+  const msg = `${site?.name ?? "WorkBuddy"} answered with model ${served || "(unnamed)"} when ${asked} was asked. This plugin only lets the model asked for answer, so the reply was stopped before it reached the client; the request may be tried on another account or another pool.`
+  return new Response(JSON.stringify({ error: { message: msg, type: "model_swapped", code: "model_swapped" } }), {
+    status: 503,
+    statusText: "Service Unavailable",
+    headers: { "content-type": "application/json", "X-Magpie-Sign-In": "kept" },
+  })
+}
+
+function swappedBlockOf(key) {
+  const e = swappedBlocked.get(key)
+  if (!e) return null
+  if (Date.now() >= e.until) {
+    swappedBlocked.delete(key)
+    return null
+  }
+  return e
+}
+
+function rememberSwapped(key, served) {
+  if (!key) return
+  swappedBlocked.set(key, { served, until: Date.now() + SWAPPED_BLOCK_MS })
+  if (swappedBlocked.size > 512) swappedBlocked.delete(swappedBlocked.keys().next().value)
+}
+
+function servedHeaders(res) {
+  const h = new Headers(res.headers)
+  h.delete("content-length")
+  h.delete("content-encoding")
+  return h
+}
+
+function servedStream(chunks, reader) {
+  let i = 0
+  return new ReadableStream({
+    async pull(ctl) {
+      if (i < chunks.length) {
+        ctl.enqueue(chunks[i++])
+        return
+      }
+      if (!reader) {
+        ctl.close()
+        return
+      }
+      const { done, value } = await reader.read()
+      if (done) {
+        ctl.close()
+        return
+      }
+      if (value) ctl.enqueue(value)
+    },
+    async cancel(reason) {
+      try {
+        await reader?.cancel(reason)
+      } catch {}
+    },
+  })
+}
+
+function servedRewrite(asked, alias, sse) {
+  const dec = new TextDecoder()
+  const enc = new TextEncoder()
+  let rest = ""
+  let whole = ""
+  const bad = (model) => new Error(`WorkBuddy answered model ${model} when ${asked} was asked`)
+  const fix = (v) => {
+    if (!v || typeof v !== "object") return false
+    let changed = false
+    const set = (o, k) => {
+      if (o && typeof o === "object" && o[k] === alias) {
+        o[k] = asked
+        changed = true
+      }
+    }
+    set(v, "model")
+    set(v.message, "model")
+    set(v.response, "model")
+    return changed
+  }
+  const check = (v) => {
+    const m = servedModelOf(v)
+    if (m && m !== asked && m !== alias) throw bad(m)
+    return fix(v)
+  }
+  const line = (l) => {
+    const raw = l.replace(/\r$/, "")
+    const m = /^data:\s?(.*)$/.exec(raw)
+    if (!m || m[1] === "[DONE]") return l
+    let v
+    try {
+      v = JSON.parse(m[1])
+    } catch {
+      return l
+    }
+    return check(v) ? `data: ${JSON.stringify(v)}` : l
+  }
+  return new TransformStream({
+    transform(chunk, ctl) {
+      const text = dec.decode(chunk, { stream: true })
+      if (!sse) {
+        whole += text
+        return
+      }
+      rest += text
+      const lines = rest.split("\n")
+      rest = lines.pop()
+      if (lines.length) ctl.enqueue(enc.encode(lines.map(line).join("\n") + "\n"))
+    },
+    flush(ctl) {
+      if (!sse) {
+        whole += dec.decode()
+        if (!whole.trim()) return
+        let v
+        try {
+          v = JSON.parse(whole)
+        } catch {
+          ctl.enqueue(enc.encode(whole))
+          return
+        }
+        if (check(v)) ctl.enqueue(enc.encode(JSON.stringify(v)))
+        else ctl.enqueue(enc.encode(whole))
+        return
+      }
+      rest += dec.decode()
+      if (rest) ctl.enqueue(enc.encode(line(rest)))
+    },
+  })
+}
+
+async function servedGuard(site, res, asked, { allowAlias = false, maxBytes = SERVED_SCAN_MAX } = {}) {
+  if (!res || !res.body || typeof asked !== "string" || !asked) return { res, served: "", verdict: "unknown" }
+  if (SERVED_VIRTUAL_MODELS.has(asked)) return { res, served: "", verdict: "virtual" }
+  const ctype = res.headers.get("content-type") ?? ""
+  const sse = /event-stream/i.test(ctype)
+  const json = !sse && /json/i.test(ctype)
+  if (!sse && !json) return { res, served: "", verdict: "unknown" }
+  const reader = res.body.getReader()
+  const dec = new TextDecoder()
+  const chunks = []
+  let text = ""
+  let served = ""
+  let ended = false
+  while (!served && text.length < maxBytes) {
+    const { done, value } = await reader.read()
+    if (done) {
+      ended = true
+      break
+    }
+    chunks.push(value)
+    text += dec.decode(value, { stream: true })
+    if (sse) served = servedModelInSSE(text)
+    else {
+      try {
+        served = servedModelOf(JSON.parse(text))
+      } catch {}
+    }
+  }
+  if (!served) {
+    return {
+      res: new Response(servedStream(chunks, ended ? null : reader), { status: res.status, statusText: res.statusText, headers: servedHeaders(res) }),
+      served: "",
+      verdict: "unknown",
+    }
+  }
+  const alias = SERVED_ALIASES.get(served) === asked ? served : ""
+  if (served === asked) {
+    const body = servedStream(chunks, ended ? null : reader).pipeThrough(servedRewrite(asked, "", sse))
+    return { res: new Response(body, { status: res.status, statusText: res.statusText, headers: servedHeaders(res) }), served, verdict: "same" }
+  }
+  if (allowAlias && alias) {
+    const body = servedStream(chunks, ended ? null : reader).pipeThrough(servedRewrite(asked, alias, sse))
+    return { res: new Response(body, { status: res.status, statusText: res.statusText, headers: servedHeaders(res) }), served, verdict: "alias" }
+  }
+  try {
+    await reader.cancel("model_swapped")
+  } catch {}
+  return { res: modelSwapped(site, asked, served), served, verdict: "swapped" }
+}
 function siteVariant(site) {
   if (typeof site === "string") {
     const s = site.trim().toLowerCase()
@@ -8196,6 +8408,19 @@ function makePlugin(site) {
           },
         },
         {
+          key: ALLOW_FREE_ALIAS,
+          label: "Treat hy4.1-flash-free as hy4.1-flash",
+          description: `WorkBuddy answers a request for hy4.1-flash with hy4.1-flash-free (the free billing id of the same Hy4.1-Flash model). Off: any reply whose model differs from the one asked for is stopped with 503 so Magpie tries the next account or pool. On: hy4.1-flash-free is accepted and rewritten back to hy4.1-flash. Other models are always stopped.`,
+          default: true,
+          labels: { zh: "把 hy4.1-flash-free 当作 hy4.1-flash", "zh-TW": "把 hy4.1-flash-free 當作 hy4.1-flash", ja: "hy4.1-flash-free を hy4.1-flash として扱う", de: "hy4.1-flash-free als hy4.1-flash behandeln" },
+          descriptions: {
+            zh: `WorkBuddy 对 hy4.1-flash 的请求会以免费计费 id hy4.1-flash-free 回答。关闭：只要回复里的模型与请求不同就中断并返回 503，由 Magpie 换下一个账号或路由池。开启：接受 hy4.1-flash-free 并把 model 字段写回 hy4.1-flash。其他模型始终会被中断。`,
+            "zh-TW": `WorkBuddy 對 hy4.1-flash 的請求會以免費計費 id hy4.1-flash-free 回答。關閉：只要回覆裡的模型與請求不同就中斷並回傳 503，由 Magpie 換下一個帳號或路由池。開啟：接受 hy4.1-flash-free 並把 model 欄位寫回 hy4.1-flash。其他模型始終會被中斷。`,
+            ja: `WorkBuddy は hy4.1-flash のリクエストに無料課金 id の hy4.1-flash-free で答えます。オフ：返答の model が違えば中断して 503 を返します。オン：hy4.1-flash-free を受け入れて hy4.1-flash に書き戻します。ほかのモデルは常に中断します。`,
+            de: `WorkBuddy antwortet auf hy4.1-flash mit der kostenlosen Abrechnungs-id hy4.1-flash-free. Aus: Abweichende Modelle werden mit 503 gestoppt. Ein: hy4.1-flash-free wird akzeptiert und zurückgeschrieben.`,
+          },
+        },
+        {
           key: DESKTOP_READONLY,
           label: "Keep desktop sign-in strictly read-only",
           description: `Never spend ${site.name} desktop's refresh token from Magpie, even near expiry, so the desktop app is never signed out. Overridden by ${site.ai ? "WORKBUDDY_AI_DESKTOP_READONLY" : "WORKBUDDY_DESKTOP_READONLY"}.`,
@@ -8437,6 +8662,15 @@ function makePlugin(site) {
             // closing tags are all that is left of (undsml)
             const offered = completion && offersTools(chat)
             chat = null
+            const allowAlias = magpie?.option?.(site.id, ALLOW_FREE_ALIAS) !== false
+            const swappedKey =
+              isServedGuardEnabled() && typeof model === "string" && model && !SERVED_VIRTUAL_MODELS.has(model)
+                ? `${site.id}|${scopeOf(a)}|${model}|${allowAlias ? 1 : 0}`
+                : ""
+            if (swappedKey) {
+              const blocked = swappedBlockOf(swappedKey)
+              if (blocked) return modelSwapped(site, model, blocked.served)
+            }
             let res = await send(body)
             // a signature WorkBuddy's own signing didn't make — a session
             // moved here from another provider keeps its thinking blocks,
@@ -8519,6 +8753,14 @@ function makePlugin(site) {
             }
             // renewed here: a mark the account had comes off
             if (res.status >= 400) return explained(res,native && !nativeOf(site, model) && [400, 404, 500].includes(res.status) ? messagesHint(site, model) : "")
+            if (res.ok && swappedKey) {
+              const g = await servedGuard(site, res, model, { allowAlias })
+              if (g.verdict === "swapped") {
+                rememberSwapped(swappedKey, g.served)
+                return g.res
+              }
+              res = g.res
+            }
             // kept as the account it went as, after any renewal
             const keptFor = extraConv ? extraScope(site, a, model, extraConv) : ""
             const relayed = async () => {
@@ -8937,4 +9179,4 @@ export const WorkBuddyAuthPlugin = makePlugin(SITES.workbuddy)
 export const WorkBuddyAIAuthPlugin = makePlugin(SITES["workbuddy-ai"])
 
 // for tests
-export const _internal = { DEVICE_SDK, REQUIRE_DEVICE_TOKEN, DESKTOP_READONLY, siteVariant, turingSdkFor, setTuringSdk, getTuringSdk: (site = "cn") => turingSdkFor(site), call, meterAsked, sendReports, deviceTokenHeaders, deviceReportHeaders, desktopFiles, readDesktop, clearDesktopSecretCache, answeredAt, refusedAt, refusedAnew, agedTurns, checkinRefused, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, invalidAt, invalidKey, keepInvalid, dropInvalid, tokenDigest, readState, stateFile, installedClient, clientVersionOf, CLIENT_VERSIONS, APP_BUNDLE, APP_BUNDLE_AI, appOf, cliOf, buildOf, checkinAgent, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, normalizeParts, FILE_TEXT_MAX, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, LISTS_KEPT, CHAT_SETTLES, repriced, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, unechoed, echoText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, refusedSignIn, signInGone, signInUnsure, unsure, failed, UNSURE_MOST, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, KIMI_WINDOW_AI, AI_WINDOWS }
+export const _internal = { DEVICE_SDK, REQUIRE_DEVICE_TOKEN, DESKTOP_READONLY, ALLOW_FREE_ALIAS, servedGuard, modelSwapped, SERVED_ALIASES, SERVED_VIRTUAL_MODELS, swappedBlockOf, rememberSwapped, siteVariant, turingSdkFor, setTuringSdk, getTuringSdk: (site = "cn") => turingSdkFor(site), call, meterAsked, sendReports, deviceTokenHeaders, deviceReportHeaders, desktopFiles, readDesktop, clearDesktopSecretCache, answeredAt, refusedAt, refusedAnew, agedTurns, checkinRefused, OFFLINE_CODE, OFFLINE_TEXT, OFFLINE_FOR, offlineSaid, offlineAnswer, offlineKept, invalidAt, invalidKey, keepInvalid, dropInvalid, tokenDigest, readState, stateFile, installedClient, clientVersionOf, CLIENT_VERSIONS, APP_BUNDLE, APP_BUNDLE_AI, appOf, cliOf, buildOf, checkinAgent, sameAccount, settleMs: SETTLE_MS, SIGN_IN, unsavedSignIns, SPEAKER, LISTENER, speechRoute, speechHeaders, spokenParts, speechAsk, spokenPcm, resampled, wavOf, speechAnswer, hearAsk, heardAnswer, speechModels, speechConfig, callText, normalizeParts, FILE_TEXT_MAX, replyFacts, reportEvents, stepOf, reporting, machineOf, endpointOf, moved, at, signInsIn, importSignIns, importFrom, otherSite, withGrowth, inputLengthOf, HIDE_DSH, hideDsh, dshHidden, planCodes, listedExtra, idFor, OFF_TAKEN, replyAfterToolsOn, withDefaultEffort, SMALL_BUDGET, defaultEffortOf, gzipped, FREE_ONLY, PRICE_TTL, LISTS_KEPT, CHAT_SETTLES, repriced, keyAccount, remoteConfig, cycleOf, typeUnions, systemAsUser, systemKey, DEFAULT_SYSTEM, EDGE_READS, fitShape, replyAfterTools, AFTER_TOOLS_REFUSED, enterpriseUsageOf, accountName, notDesktop, textOnly, runsOutOf, outlastsOf, packagesOf, endOf, enterpriseHeaders, enterpriseOf, liveModels, browserSignIn, withSystem, asReasoning, normalizeToolChoice, fitTools, fitted, renamed, unsaid, undsml, dsmlText, unechoed, echoText, offersTools, DSML_CUT, CUT_SHORT, coalesced, FILTER_SAYS, unflagged, usageOf, desktopHeld, explained, saidOf, requestIdOf, SAID_MAX, messagesHint, mergeExtraFields, extraTap, extraKept, extraFieldsOn, extraScope, extraConversation, keepExtra, withoutExtraFields, REFUSED_HINT, RESTRICTED_HINT, EXHAUSTED_HINT, REFUSED_DOC, commaPaused, commaPausedOn, opened, freeCredits, creditsOf, priceOf, fresh, ahead, lifeOf, ageOf, merge, renewedTokens, AHEAD_MS, AGED_MS, aheadHeld, SITES, renewing, renewed, refusedRefresh, refusedSignIn, signInGone, signInUnsure, unsure, failed, UNSURE_MOST, SESSION, attend, scopeOf, turnKey, conversationKey, signatureOf, isMessages, withoutUnsigned, withoutSignedThinking, prepared, answeredBefore, nativeOf, modelOf, configModels, freeWindowOf, aiWindowApplies, tokensShort, freeWindowRows, freeWindowLedger, freeWindowRouting, routingRefusalRows, readRoutingRefusals, readLedgerTail, ledgerBack, freeWindowIndex, ledgerHeld, ledgerReads, LEDGER_PRUNE, pinned, pinning, rowTime, rowAccount, ofAccount, windowOffset, windowReset, CN_WINDOWS, CN_FLASH_CAP, CN_ESTIMATE, cnWindows, routedWindowOf, cnEstimateOption, FREE_WINDOW_AI, FREE_WINDOW_SPAN, FREE_WINDOW_GAP, FREE_WINDOW_LEAD, checkinOf, API_MESSAGES: NPM_MESSAGES, API_CHAT: NPM, routingReads, routingParsed, restIdentity, routingLines, ROUTING_LINE_MAX, KIMI_WINDOW_AI, AI_WINDOWS }

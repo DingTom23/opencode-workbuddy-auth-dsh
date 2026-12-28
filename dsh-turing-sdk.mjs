@@ -6,8 +6,8 @@
 // with TTL caching, stale grace period, retry backoff, and singleflight deduplication.
 
 import { execFile } from "node:child_process"
-import { readFileSync, readdirSync, statSync } from "node:fs"
-import { homedir } from "node:os"
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs"
+import { homedir, tmpdir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { discoverAppExecutables } from "./dsh-at-rest.mjs"
@@ -168,9 +168,85 @@ export function sdkDirFromExecutable(executable, platform = process.platform, ho
   return join(dirname(executable), "resources", "app.asar.unpacked", "native", "turing-sdk")
 }
 
+export function shimCandidatesForVariant(variant, env = process.env, home = homedir()) {
+  const v = normalizeVariant(variant)
+  if (v === "ai") {
+    const custom = (env["WORKBUDDY_AI_TURING_SHIM_DIR"] ?? "").trim()
+    return [
+      ...(custom ? [custom] : []),
+      join(home, ".local", "share", "opencode-workbuddy-auth-plus-ai-shim"),
+    ]
+  }
+  const custom = (env["WORKBUDDY_TURING_SHIM_DIR"] ?? "").trim()
+  return [
+    ...(custom ? [custom] : []),
+    join(home, ".local", "share", "opencode-workbuddy-auth-plus-shim"),
+    join(home, ".local", "share", "magpie-workbuddy-turing-shim"),
+    join(home, ".dsh", "turing-sdk-macos-shim"),
+  ]
+}
+
+function toWinePath(posixPath) {
+  return "Z:" + String(posixPath).replace(/\//g, "\\")
+}
+
+function toWslWinPath(posixPath) {
+  const m = /^\/mnt\/([a-zA-Z])\/(.*)$/.exec(String(posixPath))
+  if (!m) return ""
+  return `${m[1].toUpperCase()}:\\${m[2].replace(/\//g, "\\")}`
+}
+
+export function loadLinuxRunner(
+  variant,
+  env = process.env,
+  home = homedir(),
+  exists = existsSyncNoAsar,
+  readFile = (p) => readFileSync(p, "utf8"),
+) {
+  const v = normalizeVariant(variant)
+  for (const dir of shimCandidatesForVariant(v, env, home)) {
+    const manifestPath = join(dir, "runner.json")
+    if (!exists(manifestPath)) continue
+    try {
+      const cfg = JSON.parse(readFile(manifestPath))
+      if (cfg?.variant && normalizeVariant(cfg.variant) !== v && v !== "any") continue
+      if (cfg?.mode === "wine" && cfg.wineBin && cfg.nodeExe && cfg.sdkDirLinux) {
+        if (
+          exists(cfg.wineBin) &&
+          exists(cfg.nodeExe) &&
+          isDirValidSdk(cfg.sdkDirLinux, exists)
+        ) {
+          return {
+            mode: "wine",
+            shimDir: dir,
+            wineBin: cfg.wineBin,
+            winePrefix: cfg.winePrefix || join(dir, ".wineprefix"),
+            nodeExe: cfg.nodeExe,
+            sdkDir: cfg.sdkDirLinux,
+            sdkDirWin: cfg.sdkDirWin || toWinePath(cfg.sdkDirLinux),
+          }
+        }
+      }
+      if (cfg?.mode === "wsl" && cfg.nodeExe && cfg.sdkDirLinux) {
+        if (exists(cfg.nodeExe) && isDirValidSdk(cfg.sdkDirLinux, exists)) {
+          return {
+            mode: "wsl",
+            shimDir: dir,
+            nodeExe: cfg.nodeExe,
+            sdkDir: cfg.sdkDirLinux,
+            sdkDirWin: cfg.sdkDirWin || toWslWinPath(cfg.sdkDirLinux),
+          }
+        }
+      }
+    } catch {}
+  }
+  return undefined
+}
+
 export async function discoverTuringSdkDir(options = {}) {
   const platform = options.platform ?? process.platform
   const env = options.env ?? process.env
+  const home = options.home ?? homedir()
   const exists = options.exists ?? existsSyncNoAsar
   const readFile = options.readFile ?? ((p) => readFileSync(p, "utf8"))
   const host = options.host ?? resolveHostEnvironment({ platform, env })
@@ -199,10 +275,44 @@ export async function discoverTuringSdkDir(options = {}) {
     return { found: true, sdkDir: resolved, source: "env", variant, ...(marker ? { sdkVariant: marker } : {}) }
   }
 
-  // 2. Derive from discovered desktop executables for this variant only
+  // 2. macOS compiled CFRunLoop shim (preferred on darwin so plain Node/Bun doesn't hang 15s)
+  if (platform === "darwin") {
+    for (const dir of shimCandidatesForVariant(variant, env, home)) {
+      if (!exists(join(dir, "index.cjs")) || !isDirValidSdk(dir, exists)) continue
+      const marker = readSdkVariantMarker(dir, readFile)
+      if (cfg.expectedSdkVariant && marker && marker !== cfg.expectedSdkVariant) continue
+      return {
+        found: true,
+        sdkDir: dir,
+        source: "shim",
+        variant,
+        ...(marker ? { sdkVariant: marker } : {}),
+      }
+    }
+  }
+
+  // 3. Linux standalone x86_64 Wine or WSL2 runner configured via scripts/setup-shim.sh
+  if (platform === "linux") {
+    const runner = loadLinuxRunner(variant, env, home, exists, readFile)
+    if (runner) {
+      const marker = readSdkVariantMarker(runner.sdkDir, readFile)
+      if (!cfg.expectedSdkVariant || !marker || marker === cfg.expectedSdkVariant) {
+        return {
+          found: true,
+          sdkDir: runner.sdkDir,
+          source: runner.mode,
+          variant,
+          runner,
+          ...(marker ? { sdkVariant: marker } : {}),
+        }
+      }
+    }
+  }
+
+  // 4. Derive from discovered desktop executables for this variant only
   const executables =
     options.executables ??
-    (await discoverAppExecutables({ platform, env, home: options.home ?? homedir(), exists, host, variant }))
+    (await discoverAppExecutables({ platform, env, home, exists, host, variant }))
   for (const exe of executables) {
     const candidate = sdkDirFromExecutable(exe, platform, host)
     if (!candidate || !isDirValidSdk(candidate, exists)) continue
@@ -310,6 +420,48 @@ async function runWorkerCommand(mode, sdkDir, options = {}) {
   const spawnWorker = options.spawnWorker ?? defaultSpawnWorker
   const timeoutMs = options.timeoutMs ?? (mode === "probe" ? WORKER_PROBE_TIMEOUT_MS : WORKER_TOKEN_TIMEOUT_MS)
 
+  // Special path for Linux Wine / WSL2 runner configured via scripts/setup-shim.sh
+  if (options.runner?.mode === "wine" || options.runner?.mode === "wsl") {
+    const runner = options.runner
+    const cfg = turingConfigForVariant(options.variant, env)
+    const workerArg = runner.mode === "wine" ? toWinePath(workerPath) : toWslWinPath(workerPath) || workerPath
+    const workerEnv = {
+      ...buildWorkerEnv(runner.sdkDirWin, { ...options, env, host, useElectronRuntime: false }),
+      TURING_SDK_DIR: runner.sdkDirWin,
+      TURING_CHANNEL_ID: options.channelId ?? cfg.channelId,
+      TURING_PRODUCT_NAME: options.productName ?? cfg.productName,
+      TURING_PRODUCT_VERSION: options.productVersion ?? cfg.productVersion,
+      TURING_TIMEOUT_MS: String(timeoutMs),
+    }
+    let stageDir
+    let outFile
+    try {
+      if (runner.mode === "wine") {
+        stageDir = mkdtempSync(join(tmpdir(), "wb-turing-"))
+        outFile = join(stageDir, "out.json")
+        workerEnv.WINEPREFIX = runner.winePrefix
+        workerEnv.WINEDEBUG = "-all"
+        workerEnv.TURING_OUT_FILE = toWinePath(outFile)
+      }
+      const bin = runner.mode === "wine" ? runner.wineBin : runner.nodeExe
+      const args = runner.mode === "wine" ? [runner.nodeExe, workerArg, mode] : [workerArg, mode]
+      const res = await spawnWorker(bin, args, workerEnv, timeoutMs)
+      if (outFile) {
+        try {
+          const parsed = parseWorkerJson(readFileSync(outFile, "utf8"))
+          if (parsed) return parsed
+        } catch {}
+      }
+      const parsed = parseWorkerJson(res.stdout)
+      if (parsed) return parsed
+      return { ok: false, error: res.stderr.trim() || res.error || "runner returned empty output" }
+    } finally {
+      if (stageDir) {
+        try { rmSync(stageDir, { recursive: true, force: true }) } catch {}
+      }
+    }
+  }
+
   // Prefer Electron runtime when running in WSL (Windows .node binary needs Windows runtime)
   // or when explicitly provided; otherwise try process.execPath (Node/Bun) and fallback to Electron executable if available.
   const runtimes = []
@@ -353,6 +505,7 @@ export async function probeTuringSdk(options = {}) {
   const res = await runWorkerCommand("probe", discovery.sdkDir, {
     ...options,
     executable: options.executable ?? discovery.executable,
+    runner: options.runner ?? discovery.runner,
   })
   return {
     available: Boolean(res.ok),
@@ -372,6 +525,7 @@ export async function requestTuringToken(options = {}) {
   const res = await runWorkerCommand("token", discovery.sdkDir, {
     ...options,
     executable: options.executable ?? discovery.executable,
+    runner: options.runner ?? discovery.runner,
   })
   if (res.ok && typeof res.token === "string" && res.token.trim()) {
     return { ok: true, token: res.token.trim(), sdkDir: discovery.sdkDir }
@@ -492,6 +646,7 @@ export function createTuringSdk(options = {}) {
           ...options,
           sdkDir: d.sdkDir,
           executable: options.executable ?? d.executable,
+          runner: options.runner ?? d.runner,
         })
       }),
   })

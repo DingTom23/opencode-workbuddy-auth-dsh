@@ -23,28 +23,46 @@
 
 'use strict'
 
+const fs = require('node:fs')
+
 const mode = process.argv[2] === 'probe' ? 'probe' : 'token'
 // 没有默认副本可退：SDK 来自用户机器上已安装的桌面端（或 WORKBUDDY_TURING_SDK_DIR
 // 显式指定），父进程总会在有目录时才起这个进程。空目录直接结构化报错收场。
 const sdkDir = (process.env.TURING_SDK_DIR || '').trim()
+const outFile = (process.env.TURING_OUT_FILE || '').trim()
 const timeoutMs = Number.parseInt(process.env.TURING_TIMEOUT_MS || '', 10) || 15000
-if (sdkDir === '') {
-  finish(1, { ok: false, reason: 'no-dir', message: 'TURING_SDK_DIR is not set' })
-  return
-}
+let finished = false
+let watchdog
 
-/** 收尾：先冲刷 stdout 再退出，否则 1 KB 以上的 token 会被截断。 */
+/** 收尾：支持 TURING_OUT_FILE（Wine 下绕过 libuv stdout EBADF），否则冲刷 stdout 再退出。 */
 function finish(code, payload) {
+  if (finished) return
+  finished = true
+  if (watchdog) clearTimeout(watchdog)
   const text = `${JSON.stringify(payload)}\n`
+  if (outFile) {
+    try {
+      const tmpFile = `${outFile}.tmp`
+      fs.writeFileSync(tmpFile, text, { encoding: 'utf8', mode: 0o600 })
+      fs.renameSync(tmpFile, outFile)
+    } catch {}
+    setTimeout(() => process.exit(code), 200)
+    return
+  }
   process.stdout.write(text, () => {
     process.exit(code)
   })
 }
 
+if (sdkDir === '') {
+  finish(1, { ok: false, reason: 'no-dir', message: 'TURING_SDK_DIR is not set' })
+  return
+}
+
 // 看门狗。SDK 自己的 timeoutMs 只覆盖它内部的等待，不覆盖"加载 DLL 卡住"和
 // "登录态读不到导致永不 settle"。父进程也会杀，但两个超时是有意的：父进程杀
 // 可能来不及冲刷 stdout，这里能先把结构化错误写出去。
-const watchdog = setTimeout(() => {
+watchdog = setTimeout(() => {
   finish(3, { ok: false, reason: 'timeout', message: `no answer within ${timeoutMs}ms` })
 }, timeoutMs)
 watchdog.unref?.()

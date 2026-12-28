@@ -1,7 +1,7 @@
 {
-  "name": "@magpie-community/opencode-workbuddy-auth",
-  "version": "1.1.0",
-  "description": "WorkBuddy and WorkBuddy AI provider plugins for OpenCode & Magpie — enhanced fork based on upstream 0.2.92 with real local Turing Shield SDK X-Device-Token (4m/5m TTL), CN/AI isolation, and 5.6+/5.13.x at-rest decryption",
+  "name": "opencode-workbuddy-auth-plus",
+  "version": "1.2.0",
+  "description": "WorkBuddy and WorkBuddy AI provider plugins for OpenCode & Magpie — full cross-platform Turing Shield SDK (Windows/macOS/Linux/WSL2), CN/AI isolation, served-model guard, and 5.6+/5.13.x at-rest decryption",
   "type": "module",
   "main": "./opencode.mjs",
   "exports": {
@@ -14,13 +14,22 @@
     "index.mjs",
     "opencode.mjs",
     "opencode2.mjs",
-    "README.md",
-    "LICENSE",
     "dsh-host-env.mjs",
     "dsh-at-rest.mjs",
     "dsh-turing-sdk.mjs",
-    "native/turing-sdk/worker.cjs"
+    "native/turing-sdk/worker.cjs",
+    "shim/cfpump.c",
+    "shim/index.cjs",
+    "shim/package.json",
+    "scripts/setup-shim.sh",
+    "scripts/uninstall-shim.sh",
+    "README.md",
+    "LICENSE"
   ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  },
   "keywords": [
     "opencode",
     "opencode-plugin",

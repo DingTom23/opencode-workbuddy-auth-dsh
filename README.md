@@ -1,6 +1,8 @@
-# @magpie-community/opencode-workbuddy-auth
+# opencode-workbuddy-auth-plus
 
-> **v1.1.0** — Maintained enhanced fork based on [`magpie-community/plugins` (`packages/workbuddy` `0.2.92`)](https://github.com/magpie-community/plugins/tree/main/packages/workbuddy) (MIT), with Turing Shield SDK & at-rest decryption modules adapted from [`dingminhua/dsh-connect-workbuddy`](https://github.com/dingminhua/dsh-connect-workbuddy) (MIT). Adds strictly isolated per-build (`workbuddy` vs `workbuddy-ai`) local Turing Shield SDK `X-Device-Token` on all first-party requests (4m active refresh / 5m hard expiry cap, aligned with official `109144`/`domestic` and `400111`/`overseas`/`turingfraud.net` configs and `main/device-token.js`), optional external token files (`WORKBUDDY_DEVICE_TOKEN_FILE` / `WORKBUDDY_AI_DEVICE_TOKEN_FILE`), API-key exemptions, `/auth/state` device report headers, WorkBuddy 5.6+/5.12.x/5.13.x encrypted desktop auth decryption with per-variant key caching, and strict desktop read-only isolation. See [Enhanced Features](#enhanced-features-v110) below.
+> **v1.2.0** — Cross-platform enhanced fork based on [`magpie-community/plugins` (`packages/workbuddy` `0.2.92`)](https://github.com/magpie-community/plugins/tree/main/packages/workbuddy) (MIT), with Turing Shield SDK & at-rest decryption modules adapted from [`dingminhua/dsh-connect-workbuddy`](https://github.com/dingminhua/dsh-connect-workbuddy) (MIT), and `servedGuard` + macOS `CFRunLoop` shim + Linux `x86_64` Wine runner adapted from [`wscffaa/magpie-workbuddy-turing`](https://github.com/wscffaa/magpie-workbuddy-turing) (MIT).
+>
+> **Install in Magpie:** `magpie plugin add opencode-workbuddy-auth-plus` (on macOS or Linux standalone/WSL2, run `bash scripts/setup-shim.sh [--variant cn|ai]` inside the plugin directory once). See [Enhanced Features](#enhanced-features-v120) below.
 
 Signs in to the plans of WorkBuddy, Tencent's desktop agent from CodeBuddy.
 It has one provider for each of WorkBuddy's two builds:
@@ -958,9 +960,9 @@ gives it no recheck, and a manual refresh reads the kept one (tracked in
 
 ---
 
-## Enhanced Features (`v1.1.0`)
+## Enhanced Features (`v1.2.0`)
 
-Based on upstream `@magpie-community/opencode-workbuddy-auth` `0.2.92` (`bab2d78e`, MIT; includes bounded recursive `$ref` union folding in `fitTools`), with stability modules adapted from [`dingminhua/dsh-connect-workbuddy`](https://github.com/dingminhua/dsh-connect-workbuddy) (MIT) and full WorkBuddy 5.13.x alignment, with **strict separation** between **WorkBuddy (国内版 `workbuddy`)** and **WorkBuddy AI (国际版 `workbuddy-ai`)**:
+Based on upstream `@magpie-community/opencode-workbuddy-auth` `0.2.92` (`bab2d78e`, MIT; includes bounded recursive `$ref` union folding in `fitTools`), with stability modules adapted from [`dingminhua/dsh-connect-workbuddy`](https://github.com/dingminhua/dsh-connect-workbuddy) (MIT) and `servedGuard` / macOS `CFRunLoop` shim / Linux Wine runner adapted from [`wscffaa/magpie-workbuddy-turing`](https://github.com/wscffaa/magpie-workbuddy-turing) (MIT), with **strict separation** between **WorkBuddy (国内版 `workbuddy`)** and **WorkBuddy AI (国际版 `workbuddy-ai`)**:
 
 1. **Real `X-Device-Token` via Local Turing Shield SDK (`dsh-turing-sdk.mjs` + `native/turing-sdk/worker.cjs`)**
    - Discovers each build's desktop app **strictly separately** (`WorkBuddy.exe`/`WorkBuddy-app.exe`/`WorkBuddy.app` for `workbuddy`; `WorkBuddyAI.exe`/`WorkBuddyAI-app.exe`/`WorkBuddy AI.app` for `workbuddy-ai`), and verifies `build/Release/turing-sdk-variant.json` (`domestic` vs `overseas`). `workbuddy-ai` never borrows the China build's desktop executable or Turing SDK.
@@ -981,3 +983,14 @@ Based on upstream `@magpie-community/opencode-workbuddy-auth` `0.2.92` (`bab2d78
 3. **Strict Desktop Read-Only Isolation**
    - Controlled by the Magpie provider switch **Keep desktop sign-in strictly read-only** (default: ON, override via `WORKBUDDY_DESKTOP_READONLY` / `WORKBUDDY_AI_DESKTOP_READONLY`).
    - Never spends the desktop app's refresh token from Magpie, preventing desktop/Magpie session kick-offs and `12153` refresh-token revocations.
+
+4. **Served-Model Guard (`servedGuard` + `allow_free_alias`)**
+   - Checks the upstream model reported in every SSE / JSON chat response before relaying chunks to Magpie (virtual router models such as `auto`, `default-model`, `fast-model`, `balanced-model`, `primary-model`, `deep-model` are exempt).
+   - If the response model differs from the requested model, cancels the upstream stream immediately and returns HTTP `503 model_swapped` (`X-Magpie-Sign-In: kept`) so Magpie fails over to the next account or pool; remembers the swap for 10 minutes per account/model.
+   - Optional switch **Treat `hy4.1-flash-free` as `hy4.1-flash`** (`allow_free_alias`, default: ON) normalizes the free billing alias back to `hy4.1-flash` while still blocking any cross-model swap. Disable globally via `WORKBUDDY_SERVED_GUARD=0`.
+
+5. **Cross-Platform macOS & Linux Setup (`shim/` & `scripts/setup-shim.sh`)**
+   - **Windows**: zero-setup automatic discovery (registry, versioned 5.12/5.13 installs, Electron ABI runtime).
+   - **macOS (`arm64` / `x86_64`)**: run `bash scripts/setup-shim.sh --variant cn` (or `--variant ai`) to compile the 27-line CoreFoundation `CFRunLoop` pump (`shim/cfpump.c`) locally so `turing_sdk.node` resolves in ~300–500 ms outside Electron.
+   - **Linux (`WSL2` / standalone `x86_64`)**: run `bash scripts/setup-shim.sh` to bridge your Windows host under WSL2 or extract only `native/turing-sdk` (~2 MB, SHA-256 verified) under headless `wine64` with ephemeral `TURING_OUT_FILE` IPC. Remove anytime via `bash scripts/uninstall-shim.sh`.
+   - Zero proprietary binaries are bundled in this package or repository.
