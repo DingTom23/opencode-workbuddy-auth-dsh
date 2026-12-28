@@ -1,7 +1,7 @@
 {
   "name": "@magpie-community/opencode-workbuddy-auth",
-  "version": "1.0.0",
-  "description": "WorkBuddy and WorkBuddy AI provider plugins for OpenCode & Magpie — enhanced fork with real local Turing Shield SDK X-Device-Token, CN/AI isolation, and 5.6+/5.13.x at-rest decryption",
+  "version": "1.1.0",
+  "description": "WorkBuddy and WorkBuddy AI provider plugins for OpenCode & Magpie — enhanced fork based on upstream 0.2.92 with real local Turing Shield SDK X-Device-Token (4m/5m TTL), CN/AI isolation, and 5.6+/5.13.x at-rest decryption",
   "type": "module",
   "main": "./opencode.mjs",
   "exports": {

@@ -6,7 +6,7 @@
 // with TTL caching, stale grace period, retry backoff, and singleflight deduplication.
 
 import { execFile } from "node:child_process"
-import { readFileSync, readdirSync } from "node:fs"
+import { readFileSync, readdirSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -17,6 +17,8 @@ export const WORKBUDDY_TURING_SDK_DIR_ENV = "WORKBUDDY_TURING_SDK_DIR"
 export const WORKBUDDY_AI_TURING_SDK_DIR_ENV = "WORKBUDDY_AI_TURING_SDK_DIR"
 export const WORKBUDDY_DEVICE_SDK_ENABLED_ENV = "WORKBUDDY_DEVICE_SDK_ENABLED"
 export const WORKBUDDY_AI_DEVICE_SDK_ENABLED_ENV = "WORKBUDDY_AI_DEVICE_SDK_ENABLED"
+export const WORKBUDDY_DEVICE_TOKEN_FILE_ENV = "WORKBUDDY_DEVICE_TOKEN_FILE"
+export const WORKBUDDY_AI_DEVICE_TOKEN_FILE_ENV = "WORKBUDDY_AI_DEVICE_TOKEN_FILE"
 export const TURING_CHANNEL_ID = "109144"
 export const TURING_PRODUCT_NAME = "WorkBuddy"
 export const TURING_PRODUCT_VERSION = "5.13.2"
@@ -24,6 +26,8 @@ export const TURING_AI_CHANNEL_ID = "400111"
 export const TURING_AI_PRODUCT_NAME = "workbuddy-ai"
 export const TURING_AI_PRODUCT_VERSION = "5.13.4"
 export const TURING_AI_TMF_SERVER_URL = "https://www.turingfraud.net"
+
+const MAX_TOKEN_FILE_BYTES = 8192
 
 export function turingConfigForVariant(variant, env = process.env) {
   const v = normalizeVariant(variant)
@@ -33,6 +37,7 @@ export function turingConfigForVariant(variant, env = process.env) {
       expectedSdkVariant: "overseas",
       sdkDirEnv: WORKBUDDY_AI_TURING_SDK_DIR_ENV,
       enabledEnv: WORKBUDDY_AI_DEVICE_SDK_ENABLED_ENV,
+      tokenFileEnv: WORKBUDDY_AI_DEVICE_TOKEN_FILE_ENV,
       channelId: (env["WORKBUDDY_AI_TURING_CHANNEL_ID"] ?? "").trim() || TURING_AI_CHANNEL_ID,
       productName: (env["WORKBUDDY_AI_TURING_PRODUCT_NAME"] ?? "").trim() || TURING_AI_PRODUCT_NAME,
       productVersion: (env["WORKBUDDY_AI_TURING_PRODUCT_VERSION"] ?? "").trim() || TURING_AI_PRODUCT_VERSION,
@@ -46,10 +51,35 @@ export function turingConfigForVariant(variant, env = process.env) {
     expectedSdkVariant: v === "cn" ? "domestic" : undefined,
     sdkDirEnv: WORKBUDDY_TURING_SDK_DIR_ENV,
     enabledEnv: WORKBUDDY_DEVICE_SDK_ENABLED_ENV,
+    tokenFileEnv: WORKBUDDY_DEVICE_TOKEN_FILE_ENV,
     channelId: (env["WORKBUDDY_TURING_CHANNEL_ID"] ?? "").trim() || TURING_CHANNEL_ID,
     productName: (env["WORKBUDDY_TURING_PRODUCT_NAME"] ?? "").trim() || TURING_PRODUCT_NAME,
     productVersion: (env["WORKBUDDY_TURING_PRODUCT_VERSION"] ?? "").trim() || TURING_PRODUCT_VERSION,
     tmfServerUrl: (env["WORKBUDDY_TURING_TMF_SERVER_URL"] ?? "").trim() || undefined,
+  }
+}
+
+export function readExternalTokenFile(filePath, { readFile = (p) => readFileSync(p, "utf8"), stat = statSync } = {}) {
+  const p = String(filePath ?? "").trim()
+  if (!p) return { ok: false, error: "token-file-missing" }
+  try {
+    const st = stat(p)
+    if (!st.isFile() || st.size <= 0 || st.size > MAX_TOKEN_FILE_BYTES) {
+      return { ok: false, error: "token-file-invalid-size" }
+    }
+    const raw = String(readFile(p) ?? "").trim()
+    if (!raw) return { ok: false, error: "token-file-empty" }
+    let tok = raw
+    if (raw.startsWith("{")) {
+      const parsed = JSON.parse(raw)
+      tok = typeof parsed?.token === "string" ? parsed.token.trim() : ""
+    }
+    if (!tok.startsWith("v3:") || tok.length < 100) {
+      return { ok: false, error: "token-file-malformed" }
+    }
+    return { ok: true, token: tok }
+  } catch {
+    return { ok: false, error: "token-file-unreadable" }
   }
 }
 
@@ -64,10 +94,10 @@ export function readSdkVariantMarker(sdkDir, readFile = (p) => readFileSync(p, "
   }
 }
 
-export const TURING_TOKEN_TTL_MS = 10 * 60_000
-export const TURING_STALE_GRACE_MS = 24 * 60 * 60_000
+export const TURING_TOKEN_TTL_MS = 4 * 60_000
+export const TURING_STALE_GRACE_MS = 5 * 60_000
 export const TURING_RETRY_BACKOFF_MS = 30_000
-export const TURING_REFRESH_LEAD_MS = 2 * 60_000
+export const TURING_REFRESH_LEAD_MS = 60_000
 
 const WORKER_PROBE_TIMEOUT_MS = 15_000
 const WORKER_TOKEN_TIMEOUT_MS = 20_000
@@ -351,8 +381,8 @@ export async function requestTuringToken(options = {}) {
 
 /**
  * Creates a cached, singleflight Turing Shield token source:
- * - Fresh token cached for 10m (TURING_TOKEN_TTL_MS)
- * - Stale token served during refresh failures up to 24h (TURING_STALE_GRACE_MS)
+ * - Fresh token cached for 4m (TURING_TOKEN_TTL_MS, before ~5m upstream expiry)
+ * - Stale token served during refresh failures up to 5m hard cap (TURING_STALE_GRACE_MS)
  * - Failed fetches back off for 30s (TURING_RETRY_BACKOFF_MS)
  * - Concurrent callers share a single in-flight worker call
  */
@@ -450,6 +480,12 @@ export function createTuringSdk(options = {}) {
     fetchToken:
       options.fetchToken ??
       (async () => {
+        const env = options.env ?? process.env
+        const cfg = turingConfigForVariant(options.variant, env)
+        const tokenFile = (options.tokenFile ?? env[cfg.tokenFileEnv] ?? "").trim()
+        if (tokenFile) {
+          return readExternalTokenFile(tokenFile, options)
+        }
         const d = await resolveDiscovery()
         if (!d.found) return { ok: false, error: d.reason ?? "SDK not found" }
         return requestTuringToken({

@@ -1,6 +1,6 @@
 # @magpie-community/opencode-workbuddy-auth
 
-> **v1.0.0** — Maintained enhanced fork based on [`magpie-community/plugins` (`packages/workbuddy` `0.2.91`)](https://github.com/magpie-community/plugins/tree/main/packages/workbuddy) (MIT), with Turing Shield SDK & at-rest decryption modules adapted from [`dingminhua/dsh-connect-workbuddy`](https://github.com/dingminhua/dsh-connect-workbuddy) (MIT). Adds strictly isolated per-build (`workbuddy` vs `workbuddy-ai`) local Turing Shield SDK `X-Device-Token` on all first-party requests (aligned with official `109144`/`domestic` and `400111`/`overseas`/`turingfraud.net` configs and `main/device-token.js`), `/auth/state` device report headers, WorkBuddy 5.6+/5.12.x/5.13.x encrypted desktop auth decryption with per-variant key caching, and strict desktop read-only isolation. See [Enhanced Features](#enhanced-features-v100) below.
+> **v1.1.0** — Maintained enhanced fork based on [`magpie-community/plugins` (`packages/workbuddy` `0.2.92`)](https://github.com/magpie-community/plugins/tree/main/packages/workbuddy) (MIT), with Turing Shield SDK & at-rest decryption modules adapted from [`dingminhua/dsh-connect-workbuddy`](https://github.com/dingminhua/dsh-connect-workbuddy) (MIT). Adds strictly isolated per-build (`workbuddy` vs `workbuddy-ai`) local Turing Shield SDK `X-Device-Token` on all first-party requests (4m active refresh / 5m hard expiry cap, aligned with official `109144`/`domestic` and `400111`/`overseas`/`turingfraud.net` configs and `main/device-token.js`), optional external token files (`WORKBUDDY_DEVICE_TOKEN_FILE` / `WORKBUDDY_AI_DEVICE_TOKEN_FILE`), API-key exemptions, `/auth/state` device report headers, WorkBuddy 5.6+/5.12.x/5.13.x encrypted desktop auth decryption with per-variant key caching, and strict desktop read-only isolation. See [Enhanced Features](#enhanced-features-v110) below.
 
 Signs in to the plans of WorkBuddy, Tencent's desktop agent from CodeBuddy.
 It has one provider for each of WorkBuddy's two builds:
@@ -958,9 +958,9 @@ gives it no recheck, and a manual refresh reads the kept one (tracked in
 
 ---
 
-## Enhanced Features (`v1.0.0`)
+## Enhanced Features (`v1.1.0`)
 
-Based on upstream `@magpie-community/opencode-workbuddy-auth` `0.2.91` (MIT), with stability modules adapted from [`dingminhua/dsh-connect-workbuddy`](https://github.com/dingminhua/dsh-connect-workbuddy) (MIT) and full WorkBuddy 5.13.x alignment, with **strict separation** between **WorkBuddy (国内版 `workbuddy`)** and **WorkBuddy AI (国际版 `workbuddy-ai`)**:
+Based on upstream `@magpie-community/opencode-workbuddy-auth` `0.2.92` (`bab2d78e`, MIT; includes bounded recursive `$ref` union folding in `fitTools`), with stability modules adapted from [`dingminhua/dsh-connect-workbuddy`](https://github.com/dingminhua/dsh-connect-workbuddy) (MIT) and full WorkBuddy 5.13.x alignment, with **strict separation** between **WorkBuddy (国内版 `workbuddy`)** and **WorkBuddy AI (国际版 `workbuddy-ai`)**:
 
 1. **Real `X-Device-Token` via Local Turing Shield SDK (`dsh-turing-sdk.mjs` + `native/turing-sdk/worker.cjs`)**
    - Discovers each build's desktop app **strictly separately** (`WorkBuddy.exe`/`WorkBuddy-app.exe`/`WorkBuddy.app` for `workbuddy`; `WorkBuddyAI.exe`/`WorkBuddyAI-app.exe`/`WorkBuddy AI.app` for `workbuddy-ai`), and verifies `build/Release/turing-sdk-variant.json` (`domestic` vs `overseas`). `workbuddy-ai` never borrows the China build's desktop executable or Turing SDK.
@@ -968,7 +968,8 @@ Based on upstream `@magpie-community/opencode-workbuddy-auth` `0.2.91` (MIT), wi
      - **CN (`workbuddy`)**: `channelId: 109144`, `productName: "WorkBuddy"`, `productVersion: "5.13.2"`, `variant: "domestic"`
      - **AI (`workbuddy-ai`)**: `channelId: 400111`, `productName: "workbuddy-ai"`, `productVersion: "5.13.4"`, `variant: "overseas"`, `tmfServerUrl: "https://www.turingfraud.net"` (passed on macOS 5-arg `configure`)
      - All overridable via `WORKBUDDY_TURING_*` and `WORKBUDDY_AI_TURING_*` env vars.
-   - Runs `turing_sdk.node` inside an isolated worker subprocess with 10-minute TTL caching, 24-hour stale grace period, 30-second retry backoff, and singleflight deduplication.
+   - Runs `turing_sdk.node` inside an isolated worker subprocess with **4-minute active refresh TTL** and **5-minute hard expiry cap** (matching official `DEFAULT_REFRESH_INTERVAL_MS = 300000` so expired tokens are never sent), 30-second retry backoff, and singleflight deduplication.
+   - Supports optional external token files (`WORKBUDDY_DEVICE_TOKEN_FILE` / `WORKBUDDY_AI_DEVICE_TOKEN_FILE`, bare `v3:...` or `{"token":"v3:..."}`) for headless Linux ARM64 / container deployments, and automatically exempts API-key (`ck_`/`pt_`) sessions from Turing SDK lookups and `require_device_token` blocks.
    - Attaches `X-Device-Token` to **all first-party requests** — chat, usage/billing reads, token refresh, login polling, daily check-in, `/v3/config` & enterprise model lists, `/v2/report`, and speech — matching WorkBuddy 5.13.x's `main/device-token.js` global outbound header provider; also sends `X-Device-Id`, `X-Channel-Device-Id`, and `X-Device-Name` on `/auth/state` matching `main/server.js`. Silently omits `X-Device-Token` if that build's desktop app is not installed (never fabricates fake tokens).
    - Controlled by the Magpie provider switch **Send real X-Device-Token (Turing SDK)** (default: ON) or env vars `WORKBUDDY_DEVICE_SDK_ENABLED` / `WORKBUDDY_AI_DEVICE_SDK_ENABLED` and `WORKBUDDY_TURING_SDK_DIR` / `WORKBUDDY_AI_TURING_SDK_DIR`.
    - Optional strict guard switch **Require real X-Device-Token (fail-closed)** (`require_device_token`, default: OFF; override via `WORKBUDDY_REQUIRE_DEVICE_TOKEN` / `WORKBUDDY_AI_REQUIRE_DEVICE_TOKEN`): blocks chat requests locally with HTTP 503 (`X-Magpie-Sign-In: kept`) whenever no real `X-Device-Token` is available from that build's SDK.

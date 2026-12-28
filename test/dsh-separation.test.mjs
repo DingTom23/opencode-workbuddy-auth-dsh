@@ -1,5 +1,7 @@
 import assert from "node:assert/strict"
 import { createCipheriv, randomBytes } from "node:crypto"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { describe, it } from "node:test"
 import {
@@ -23,9 +25,14 @@ import {
   TURING_CHANNEL_ID,
   TURING_PRODUCT_NAME,
   TURING_PRODUCT_VERSION,
+  TURING_STALE_GRACE_MS,
+  TURING_TOKEN_TTL_MS,
   buildWorkerEnv,
+  createTuringSdk,
+  createTuringTokenSource,
   discoverTuringSdkDir,
   isDeviceSdkEnvEnabled,
+  readExternalTokenFile,
   turingConfigForVariant,
 } from "../dsh-turing-sdk.mjs"
 import { _internal } from "../index.mjs"
@@ -420,6 +427,131 @@ describe("DSH CN / AI strict separation", () => {
       else process.env.WORKBUDDY_DEVICE_SDK_ENABLED = origEnv
       if (origAiEnv === undefined) delete process.env.WORKBUDDY_AI_DEVICE_SDK_ENABLED
       else process.env.WORKBUDDY_AI_DEVICE_SDK_ENABLED = origAiEnv
+    }
+  })
+
+  it("enforces 4m active TTL and 5m hard cap so expired tokens are never sent", async () => {
+    assert.equal(TURING_TOKEN_TTL_MS, 4 * 60_000)
+    assert.equal(TURING_STALE_GRACE_MS, 5 * 60_000)
+
+    let now = 1_000_000
+    let count = 0
+    let shouldFail = false
+    const src = createTuringTokenSource({
+      now: () => now,
+      fetchToken: async () => {
+        if (shouldFail) return { ok: false, error: "boom" }
+        count++
+        return { ok: true, token: `v3:tok-${count}-${"a".repeat(120)}` }
+      },
+    })
+
+    const t1 = await src.current()
+    assert.ok(t1?.startsWith("v3:tok-1-"))
+    assert.equal(count, 1)
+
+    // Within 4m: cached
+    now += 3 * 60_000 + 30_000
+    assert.equal(await src.current(), t1)
+    assert.equal(count, 1)
+
+    // At 4m30s, refresh fails: still under 5m hard cap so stale token is allowed
+    shouldFail = true
+    now += 60_000
+    assert.equal(await src.current(), t1)
+
+    // At 5m01s, past hard cap: must NEVER emit expired token
+    now += 31_000
+    assert.equal(await src.current(), undefined)
+  })
+
+  it("reads bare and JSON external token files per variant and rejects malformed files", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "wb-tok-"))
+    try {
+      const bareTok = "v3:" + "B".repeat(140)
+      const jsonTok = "v3:" + "J".repeat(140)
+      const bareFile = join(dir, "cn.txt")
+      const jsonFile = join(dir, "ai.json")
+      const badFile = join(dir, "bad.txt")
+      writeFileSync(bareFile, bareTok + "\n", "utf8")
+      writeFileSync(jsonFile, JSON.stringify({ token: jsonTok }), "utf8")
+      writeFileSync(badFile, "not-a-token", "utf8")
+
+      assert.deepEqual(readExternalTokenFile(bareFile), { ok: true, token: bareTok })
+      assert.deepEqual(readExternalTokenFile(jsonFile), { ok: true, token: jsonTok })
+      assert.equal(readExternalTokenFile(badFile).ok, false)
+
+      const cnSdk = createTuringSdk({
+        variant: "cn",
+        env: { WORKBUDDY_DEVICE_TOKEN_FILE: bareFile, WORKBUDDY_AI_DEVICE_TOKEN_FILE: jsonFile },
+      })
+      const aiSdk = createTuringSdk({
+        variant: "ai",
+        env: { WORKBUDDY_DEVICE_TOKEN_FILE: bareFile, WORKBUDDY_AI_DEVICE_TOKEN_FILE: jsonFile },
+      })
+      assert.equal(await cnSdk.tokens.current(), bareTok)
+      assert.equal(await aiSdk.tokens.current(), jsonTok)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("bounds multiplying $ref union folding in fitTools (upstream 0.2.92)", () => {
+    const defs = {}
+    for (let lvl = 0; lvl < 6; lvl++) {
+      const next = lvl === 5 ? { type: "object", properties: { leaf: { type: "string" } } } : { anyOf: Array.from({ length: 5 }, (_, i) => ({ $ref: `#/$defs/L${lvl + 1}_${i}` })) }
+      for (let i = 0; i < 5; i++) defs[`L${lvl}_${i}`] = next
+    }
+    const body = {
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "deep_union",
+            parameters: {
+              $defs: defs,
+              anyOf: Array.from({ length: 5 }, (_, i) => ({ $ref: `#/$defs/L0_${i}` })),
+            },
+          },
+        },
+      ],
+    }
+    const started = Date.now()
+    const res = _internal.fitTools(body)
+    const elapsed = Date.now() - started
+    assert.equal(res.changed, true)
+    assert.equal(body.tools[0].function.parameters.type, "object")
+    assert.ok(elapsed < 2000, `fitTools took too long: ${elapsed}ms`)
+  })
+
+  it("exempts API-key accounts from X-Device-Token", async () => {
+    const origFetch = globalThis.fetch
+    const seenHeaders = []
+    _internal.setTuringSdk({
+      tokens: { current: async () => "v3:should-not-be-sent", readout: () => ({}), clear: () => {} },
+      info: async () => ({ found: true }),
+      clear: () => {},
+    })
+    globalThis.fetch = async (_url, init) => {
+      seenHeaders.push(init?.headers)
+      return new Response(JSON.stringify({ code: 0, data: { models: [], agents: [] } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    }
+    try {
+      const keyAcct = { source: "key", key: "ck_test_12345678", access: "ck_test_12345678", uid: "anonymous_12345678", domain: "www.workbuddy.cn" }
+      await _internal.liveModels(_internal.SITES.workbuddy, keyAcct)
+      await _internal.meterAsked(_internal.SITES.workbuddy, keyAcct, "/billing/meter/get-user-resource-summary")
+      await _internal.sendReports(_internal.SITES.workbuddy, keyAcct, [[{ eventCode: "test" }]])
+      assert.equal(seenHeaders.length, 3)
+      for (const h of seenHeaders) {
+        const val = typeof h?.get === "function" ? h.get("x-device-token") : h?.["X-Device-Token"]
+        assert.equal(val ?? undefined, undefined)
+      }
+    } finally {
+      globalThis.fetch = origFetch
+      _internal.setTuringSdk(undefined)
     }
   })
 })
