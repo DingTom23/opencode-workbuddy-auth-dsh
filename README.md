@@ -1,8 +1,8 @@
 # opencode-workbuddy-auth-plus
 
-> **v1.2.0** — Cross-platform enhanced fork based on [`magpie-community/plugins` (`packages/workbuddy` `0.2.92`)](https://github.com/magpie-community/plugins/tree/main/packages/workbuddy) (MIT), with Turing Shield SDK & at-rest decryption modules adapted from [`dingminhua/dsh-connect-workbuddy`](https://github.com/dingminhua/dsh-connect-workbuddy) (MIT), and `servedGuard` + macOS `CFRunLoop` shim + Linux `x86_64` Wine runner adapted from [`wscffaa/magpie-workbuddy-turing`](https://github.com/wscffaa/magpie-workbuddy-turing) (MIT).
+> **v1.2.1** — Cross-platform enhanced fork based on [`magpie-community/plugins` (`packages/workbuddy` `0.2.93`)](https://github.com/magpie-community/plugins/tree/main/packages/workbuddy) (MIT), with Turing Shield SDK & at-rest decryption modules adapted from [`dingminhua/dsh-connect-workbuddy`](https://github.com/dingminhua/dsh-connect-workbuddy) (MIT), and `servedGuard` + macOS `CFRunLoop` shim + Linux `x86_64` Wine runner adapted from [`wscffaa/magpie-workbuddy-turing`](https://github.com/wscffaa/magpie-workbuddy-turing) (MIT).
 >
-> **Install in Magpie:** `magpie plugin add opencode-workbuddy-auth-plus` (on macOS or Linux standalone/WSL2, run `bash scripts/setup-shim.sh [--variant cn|ai]` inside the plugin directory once). See [Enhanced Features](#enhanced-features-v120) below.
+> **Install in Magpie:** `magpie plugin add opencode-workbuddy-auth-plus` (on macOS or Linux standalone/WSL2, run `bash scripts/setup-shim.sh [--variant cn|ai]` inside the plugin directory once). See [Enhanced Features](#enhanced-features-v121) below.
 
 Signs in to the plans of WorkBuddy, Tencent's desktop agent from CodeBuddy.
 It has one provider for each of WorkBuddy's two builds:
@@ -743,6 +743,12 @@ What is measured, and what is easy to read wrongly:
 - **The window is fixed, not sliding.** It runs 24 hours (kimi's 5, below) from the first
   request answered after the previous window ended, not from the reset
   instant; a gap between the two means the new window starts later.
+- **An ended window reads 0.** Until the next request opens a new one, the
+  card stays with nothing spent and no reset, for an account that asked the
+  model in the last day. magpie's *Free quota by expiry* then still knows of
+  the free tokens and spends them before the credits. Before 0.2.93 the card
+  went away until a request opened a window. After a day without a request it
+  still does.
 - **`deepseek-v4.1-flash-sg` shares the window.** It is the paid id of the
   same model (`ModelRateLimitCap` in the product config), not a second
   allowance — switching to it continues the same window, at `x0.03`.
@@ -960,9 +966,9 @@ gives it no recheck, and a manual refresh reads the kept one (tracked in
 
 ---
 
-## Enhanced Features (`v1.2.0`)
+## Enhanced Features (`v1.2.1`)
 
-Based on upstream `@magpie-community/opencode-workbuddy-auth` `0.2.92` (`bab2d78e`, MIT; includes bounded recursive `$ref` union folding in `fitTools`), with stability modules adapted from [`dingminhua/dsh-connect-workbuddy`](https://github.com/dingminhua/dsh-connect-workbuddy) (MIT) and `servedGuard` / macOS `CFRunLoop` shim / Linux Wine runner adapted from [`wscffaa/magpie-workbuddy-turing`](https://github.com/wscffaa/magpie-workbuddy-turing) (MIT), with **strict separation** between **WorkBuddy (国内版 `workbuddy`)** and **WorkBuddy AI (国际版 `workbuddy-ai`)**:
+Based on upstream `@magpie-community/opencode-workbuddy-auth` `0.2.93` (`942318c3`, MIT; includes idle free-window 0-used card for WorkBuddy AI and bounded recursive `$ref` union folding in `fitTools`), with stability modules adapted from [`dingminhua/dsh-connect-workbuddy`](https://github.com/dingminhua/dsh-connect-workbuddy) (MIT) and `servedGuard` / macOS `CFRunLoop` shim / Linux Wine runner adapted from [`wscffaa/magpie-workbuddy-turing`](https://github.com/wscffaa/magpie-workbuddy-turing) (MIT), with **strict separation** between **WorkBuddy (国内版 `workbuddy`)** and **WorkBuddy AI (国际版 `workbuddy-ai`)**:
 
 1. **Real `X-Device-Token` via Local Turing Shield SDK (`dsh-turing-sdk.mjs` + `native/turing-sdk/worker.cjs`)**
    - Discovers each build's desktop app **strictly separately** (`WorkBuddy.exe`/`WorkBuddy-app.exe`/`WorkBuddy.app` for `workbuddy`; `WorkBuddyAI.exe`/`WorkBuddyAI-app.exe`/`WorkBuddy AI.app` for `workbuddy-ai`), and verifies `build/Release/turing-sdk-variant.json` (`domestic` vs `overseas`). `workbuddy-ai` never borrows the China build's desktop executable or Turing SDK.

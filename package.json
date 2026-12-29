@@ -1,6 +1,6 @@
 {
   "name": "opencode-workbuddy-auth-plus",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "WorkBuddy and WorkBuddy AI provider plugins for OpenCode & Magpie — full cross-platform Turing Shield SDK (Windows/macOS/Linux/WSL2), CN/AI isolation, served-model guard, and 5.6+/5.13.x at-rest decryption",
   "type": "module",
   "main": "./opencode.mjs",
