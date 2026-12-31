@@ -27,7 +27,7 @@ export const TURING_AI_PRODUCT_NAME = "workbuddy-ai"
 export const TURING_AI_PRODUCT_VERSION = "5.13.4"
 export const TURING_AI_TMF_SERVER_URL = "https://www.turingfraud.net"
 
-const MAX_TOKEN_FILE_BYTES = 8192
+const MAX_TOKEN_FILE_BYTES = 65536
 
 export function turingConfigForVariant(variant, env = process.env) {
   const v = normalizeVariant(variant)

@@ -153,3 +153,82 @@ test("shimCandidatesForVariant strictly isolates cn and ai shim dirs", () => {
   assert.ok(!aiDirs.some((d) => d.includes("magpie-workbuddy-turing-shim")))
   assert.ok(!aiDirs.some((d) => d.includes(".dsh")))
 })
+
+test("allowAlias accepts deepseek-v4.1-flash-free and generic <model>-free aliases", async () => {
+  // deepseek-v4.1-flash -> deepseek-v4.1-flash-free (Issue #2)
+  const dsStrict = await servedGuard(site, streamResponse([sseChunk("deepseek-v4.1-flash-free")]), "deepseek-v4.1-flash")
+  assert.equal(dsStrict.verdict, "swapped")
+  assert.equal(dsStrict.res.status, 503)
+
+  const dsSse = await servedGuard(site, streamResponse([sseChunk("deepseek-v4.1-flash-free", "a") + "data: [DONE]\n\n"]), "deepseek-v4.1-flash", { allowAlias: true })
+  assert.equal(dsSse.verdict, "alias")
+  assert.equal(dsSse.res.status, 200)
+  const dsText = await dsSse.res.text()
+  assert.equal(dsText.includes("deepseek-v4.1-flash-free"), false)
+  assert.equal(dsText.includes('"model":"deepseek-v4.1-flash"'), true)
+
+  const dsJsonBody = JSON.stringify({ id: "x", model: "deepseek-v4.1-flash-free", choices: [{ message: { content: "hi" } }] })
+  const dsJson = await servedGuard(site, streamResponse([dsJsonBody], "application/json"), "deepseek-v4.1-flash", { allowAlias: true })
+  assert.equal(dsJson.verdict, "alias")
+  assert.equal((await dsJson.res.json()).model, "deepseek-v4.1-flash")
+
+  // generic future <model>-free alias
+  const kimiStrict = await servedGuard(site, streamResponse([sseChunk("kimi-k3.2-flash-free")]), "kimi-k3.2-flash")
+  assert.equal(kimiStrict.verdict, "swapped")
+  assert.equal(kimiStrict.res.status, 503)
+
+  const kimiAliased = await servedGuard(site, streamResponse([sseChunk("kimi-k3.2-flash-free") + "data: [DONE]\n\n"]), "kimi-k3.2-flash", { allowAlias: true })
+  assert.equal(kimiAliased.verdict, "alias")
+  const kimiText = await kimiAliased.res.text()
+  assert.equal(kimiText.includes("kimi-k3.2-flash-free"), false)
+  assert.equal(kimiText.includes('"model":"kimi-k3.2-flash"'), true)
+})
+
+test("allowAlias still blocks non-free suffixes, cross-model -free, reverse, and double -free", async () => {
+  const cases = [
+    ["deepseek-v4.1-flash", "deepseek-v4.1-flash-sg"],
+    ["deepseek-v4.1-flash", "glm-5.4-free"],
+    ["deepseek-v4.1-flash-free", "deepseek-v4.1-flash"],
+    ["deepseek-v4.1-flash-free", "deepseek-v4.1-flash-free-free"],
+  ]
+  for (const [asked, served] of cases) {
+    const r = await servedGuard(site, streamResponse([sseChunk(served)]), asked, { allowAlias: true })
+    assert.equal(r.verdict, "swapped", `${asked} -> ${served}`)
+    assert.equal(r.res.status, 503, `${asked} -> ${served}`)
+  }
+})
+
+test("allowAlias accepts <model>-paid answered as base <model> (wscffaa#21)", async () => {
+  for (const [asked, served] of [
+    ["deepseek-v4.1-flash-paid", "deepseek-v4.1-flash"],
+    ["hy4.1-flash-paid", "hy4.1-flash"],
+  ]) {
+    const strict = await servedGuard(site, streamResponse([sseChunk(served)]), asked)
+    assert.equal(strict.verdict, "swapped", `strict ${asked} -> ${served}`)
+    assert.equal(strict.res.status, 503)
+
+    const sse = await servedGuard(site, streamResponse([sseChunk(served) + "data: [DONE]\n\n"]), asked, { allowAlias: true })
+    assert.equal(sse.verdict, "alias", `sse ${asked} -> ${served}`)
+    assert.equal(sse.res.status, 200)
+    const text = await sse.res.text()
+    assert.equal(text.includes(`"model":"${asked}"`), true)
+
+    const jsonBody = JSON.stringify({ id: "x", model: served, choices: [{ message: { content: "ok" } }] })
+    const json = await servedGuard(site, streamResponse([jsonBody], "application/json"), asked, { allowAlias: true })
+    assert.equal(json.verdict, "alias", `json ${asked} -> ${served}`)
+    assert.equal((await json.res.json()).model, asked)
+  }
+})
+
+test("allowAlias never allows free->paid upgrades or cross-model -paid swaps", async () => {
+  const cases = [
+    ["deepseek-v4.1-flash", "deepseek-v4.1-flash-paid"],
+    ["deepseek-v4.1-flash-paid", "deepseek-v4.1-flash-free"],
+    ["deepseek-v4.1-flash-paid", "glm-5.4"],
+  ]
+  for (const [asked, served] of cases) {
+    const r = await servedGuard(site, streamResponse([sseChunk(served)]), asked, { allowAlias: true })
+    assert.equal(r.verdict, "swapped", `${asked} -> ${served}`)
+    assert.equal(r.res.status, 503, `${asked} -> ${served}`)
+  }
+})

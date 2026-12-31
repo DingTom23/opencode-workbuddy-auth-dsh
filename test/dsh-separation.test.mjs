@@ -554,4 +554,139 @@ describe("DSH CN / AI strict separation", () => {
       _internal.setTuringSdk(undefined)
     }
   })
+
+  it("defaults require_device_token to fail-closed ON for CN and OFF for AI (v1.3.0)", async () => {
+    const { WorkBuddyAuthPlugin, WorkBuddyAIAuthPlugin } = await import("../index.mjs")
+    const origFetch = globalThis.fetch
+    const origEnv = process.env.WORKBUDDY_REQUIRE_DEVICE_TOKEN
+    const origCnEnv = process.env.WORKBUDDY_CN_REQUIRE_DEVICE_TOKEN
+    const origAiEnv = process.env.WORKBUDDY_AI_REQUIRE_DEVICE_TOKEN
+    const origSdkEnv = process.env.WORKBUDDY_DEVICE_SDK_ENABLED
+    const origAiSdkEnv = process.env.WORKBUDDY_AI_DEVICE_SDK_ENABLED
+    delete process.env.WORKBUDDY_REQUIRE_DEVICE_TOKEN
+    delete process.env.WORKBUDDY_CN_REQUIRE_DEVICE_TOKEN
+    delete process.env.WORKBUDDY_AI_REQUIRE_DEVICE_TOKEN
+    process.env.WORKBUDDY_DEVICE_SDK_ENABLED = "1"
+    process.env.WORKBUDDY_AI_DEVICE_SDK_ENABLED = "1"
+
+    let fetchCalls = 0
+    globalThis.fetch = async (url) => {
+      if (String(url).includes("/chat/completions")) fetchCalls++
+      return new Response(JSON.stringify({ id: "x", model: "glm-5.4", choices: [{ message: { content: "ok" } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    }
+    const unavailableSdk = {
+      tokens: { current: async () => undefined, readout: () => ({ lastError: "sdk-missing" }), clear: () => {} },
+      info: async () => ({ found: false, reason: "sdk-missing" }),
+      clear: () => {},
+    }
+    _internal.setTuringSdk(unavailableSdk, "cn")
+    _internal.setTuringSdk(unavailableSdk, "ai")
+    try {
+      const cnPlugin = await WorkBuddyAuthPlugin({ client: { auth: { set: async () => {} } } })
+      const aiPlugin = await WorkBuddyAIAuthPlugin({ client: { auth: { set: async () => {} } } })
+      const cnOpt = cnPlugin.auth.options.find((o) => o.key === _internal.REQUIRE_DEVICE_TOKEN)
+      const aiOpt = aiPlugin.auth.options.find((o) => o.key === _internal.REQUIRE_DEVICE_TOKEN)
+      assert.equal(cnOpt.default, true)
+      assert.equal(aiOpt.default, false)
+
+      const makeAuth = (domain) => async () => ({
+        type: "oauth",
+        access: "tok-access-123",
+        refresh: "tok-refresh-123",
+        expires: Date.now() + 3600_000,
+        uid: "u1",
+        accountId: "a1",
+        domain,
+      })
+      const cnLoaded = await cnPlugin.auth.loader(makeAuth("www.workbuddy.cn"))
+      const cnRes = await cnLoaded.fetch("https://copilot.tencent.com/v2/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "glm-5.4", messages: [{ role: "user", content: "hi" }] }),
+      })
+      assert.equal(cnRes.status, 503)
+      const cnBody = await cnRes.json()
+      assert.equal(cnBody.error.code, "device_token_required")
+      assert.equal(fetchCalls, 0)
+
+      // Explicit WORKBUDDY_REQUIRE_DEVICE_TOKEN=0 disables CN fail-closed
+      process.env.WORKBUDDY_REQUIRE_DEVICE_TOKEN = "0"
+      const cnOpenRes = await cnLoaded.fetch("https://copilot.tencent.com/v2/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "glm-5.4", messages: [{ role: "user", content: "hi" }] }),
+      })
+      assert.equal(cnOpenRes.status, 200)
+      assert.equal(fetchCalls, 1)
+
+      // AI defaults to fail-open
+      const aiLoaded = await aiPlugin.auth.loader(makeAuth("www.codebuddy.ai"))
+      const aiRes = await aiLoaded.fetch("https://www.workbuddy.ai/v2/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "glm-5.4", messages: [{ role: "user", content: "hi" }] }),
+      })
+      assert.equal(aiRes.status, 200)
+      assert.equal(fetchCalls, 2)
+    } finally {
+      globalThis.fetch = origFetch
+      _internal.setTuringSdk(undefined, "cn")
+      _internal.setTuringSdk(undefined, "ai")
+      if (origEnv === undefined) delete process.env.WORKBUDDY_REQUIRE_DEVICE_TOKEN
+      else process.env.WORKBUDDY_REQUIRE_DEVICE_TOKEN = origEnv
+      if (origCnEnv === undefined) delete process.env.WORKBUDDY_CN_REQUIRE_DEVICE_TOKEN
+      else process.env.WORKBUDDY_CN_REQUIRE_DEVICE_TOKEN = origCnEnv
+      if (origAiEnv === undefined) delete process.env.WORKBUDDY_AI_REQUIRE_DEVICE_TOKEN
+      else process.env.WORKBUDDY_AI_REQUIRE_DEVICE_TOKEN = origAiEnv
+      if (origSdkEnv === undefined) delete process.env.WORKBUDDY_DEVICE_SDK_ENABLED
+      else process.env.WORKBUDDY_DEVICE_SDK_ENABLED = origSdkEnv
+      if (origAiSdkEnv === undefined) delete process.env.WORKBUDDY_AI_DEVICE_SDK_ENABLED
+      else process.env.WORKBUDDY_AI_DEVICE_SDK_ENABLED = origAiSdkEnv
+    }
+  })
+
+  it("keeps sign-in without spending refresh token on bare HTML 401 (upstream 0.2.100)", async () => {
+    const { WorkBuddyAuthPlugin } = await import("../index.mjs")
+    const origFetch = globalThis.fetch
+    const origReqEnv = process.env.WORKBUDDY_REQUIRE_DEVICE_TOKEN
+    process.env.WORKBUDDY_REQUIRE_DEVICE_TOKEN = "0"
+    let refreshCalls = 0
+    globalThis.fetch = async (url) => {
+      if (String(url).includes("/auth/token/refresh")) {
+        refreshCalls++
+        return new Response(JSON.stringify({ code: 12153, message: "refresh token revoked" }), { status: 400 })
+      }
+      return new Response("<html>401 Authorization Required</html>", {
+        status: 401,
+        headers: { "content-type": "text/html" },
+      })
+    }
+    try {
+      const plugin = await WorkBuddyAuthPlugin({ client: { auth: { set: async () => {} } } })
+      const loaded = await plugin.auth.loader(async () => ({
+        type: "oauth",
+        access: "tok-bare-access",
+        refresh: "tok-bare-refresh",
+        expires: Date.now() + 3600_000,
+        uid: "u-bare",
+        accountId: "a-bare",
+        domain: "www.workbuddy.cn",
+      }))
+      const res = await loaded.fetch("https://copilot.tencent.com/v2/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "glm-5.4", messages: [{ role: "user", content: "hi" }] }),
+      })
+      assert.equal(res.status, 401)
+      assert.equal(res.headers.get("X-Magpie-Sign-In"), "kept")
+      assert.equal(refreshCalls, 0)
+    } finally {
+      globalThis.fetch = origFetch
+      if (origReqEnv === undefined) delete process.env.WORKBUDDY_REQUIRE_DEVICE_TOKEN
+      else process.env.WORKBUDDY_REQUIRE_DEVICE_TOKEN = origReqEnv
+    }
+  })
 })
