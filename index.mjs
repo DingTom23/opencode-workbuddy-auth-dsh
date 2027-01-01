@@ -5279,6 +5279,29 @@ const edgeCodes = new WeakMap()
 // sign-in (magpie's check-in, モモコ on Discord).
 const invalidToken = (res) => res?.status === 401 && /invalid_token/i.test(res.headers.get("www-authenticate") ?? "")
 
+// refusalCode is the WorkBuddy error code a chat's 401 names, 0 when it
+// names none: the billing API's behind an edgeRefused (edgeCodes), else the
+// JSON body's, read from a copy as meter reads one. A page, an empty body
+// and one that can't be read within CODE_MS name none, so no refresh token
+// is spent on what isn't known to refuse the sign-in (plugins#2156, #3100).
+const CODE_MS = 5000
+async function refusalCode(res) {
+  if (edgeCodes.has(res)) return edgeCodes.get(res)
+  if (/text\/html/i.test(res.headers.get("content-type") ?? "")) return 0
+  let timer
+  try {
+    const late = new Promise((done) => (timer = setTimeout(done, CODE_MS, "")))
+    return Number.parseInt(JSON.parse(await Promise.race([res.clone().text(), late]))?.code, 10) || 0
+  } catch {
+    return 0
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+// refusedBy says in magpie's log what made a 401 a refusal of the sign-in.
+const refusedBy = (tokenRefused, code) => (tokenRefused ? "with invalid_token" : code ? `with code ${code}` : "without invalid_token or a code")
+
 // GONE_WORDS are WorkBuddy's words for a sign-in that can't come back:
 // "refresh token failed:idsvc token: invalid_grant: refresh token revoked
 // (http 401)" in every report of one (plugins#2156, #2228), "12153:refresh
@@ -5335,7 +5358,7 @@ const signInUnsure = (e) =>
 // renewed here (desktopHeld) is let go, but its refresh token is never
 // spent for a refusal, which would sign the app itself out (see
 // desktopSignIn).
-async function reissued(site, client, getAuth, a, began, asked) {
+async function reissued(site, client, getAuth, a, began, asked, by) {
   if (a.source === "desktop") {
     desktopHeld.delete(site.id + "|" + a.uid)
     const d = await readDesktop(site)
@@ -5356,7 +5379,7 @@ async function reissued(site, client, getAuth, a, began, asked) {
   // its last renewal's token was refused a moment ago, or too many were
   const held = anewHeld(site, a)
   if (held) return anewSaid(held)
-  const said = { client, why: `${asked} was refused (401)` }
+  const said = { client, why: `${asked} was refused (401) ${by}` }
   try {
     const next = await renew(site, a, (n) => saveRenewed(site, client, n, a.refresh), client, said)
     return next.access !== a.access ? { a: next } : { why: "renewing it gave the same token", kind: "unknown" }
@@ -8607,7 +8630,7 @@ function makePlugin(site) {
       }
       await res.body?.cancel().catch(() => {})
       if (a.source === "key") return mark(keyRefused(site, true))
-      const r = await reissued(site, client, getAuth, a, stored?.access, "a speech request")
+      const r = await reissued(site, client, getAuth, a, stored?.access, "a speech request", refusedBy(true))
       if (!r.a) return mark(signedOut(site, a, r.why, gone(a, r, true)))
       a = r.a
       const again = await send()
@@ -9034,7 +9057,9 @@ function makePlugin(site) {
               // on settle timers; otherwise pass the 401 back kept. Desktop sign-ins
               // (reissued rereads the app's file), invalid_token or WorkBuddy-coded
               // 401s, and sign-ins with no refresh token to spend go on as before.
-              if (refreshable(a) && a.source !== "desktop" && !invalidToken(res) && (edgeCodes.get(res) === 0 || /text\/html/i.test(res.headers.get("content-type") ?? ""))) {
+              const tokenRefused = invalidToken(res)
+              const code = tokenRefused ? 0 : await refusalCode(res)
+              if (refreshable(a) && a.source !== "desktop" && !tokenRefused && !code) {
                 bareSaid(site, client, a, "a chat")
                 const newer = resendable(b) ? await savedElsewhere(getAuth, [stored?.access, a.access].filter(Boolean)).catch(() => null) : null
                 if (!newer || newer.access === a.access) return kept(res, "kept")
@@ -9050,8 +9075,8 @@ function makePlugin(site) {
               }
               if (!resendable(b)) return res
               await res.body?.cancel().catch(() => {})
-              const r = await reissued(site, client, getAuth, a, stored.access, "a chat")
-              if (!r.a) return out(r.why, gone(a, r, invalidToken(res)), res)
+              const r = await reissued(site, client, getAuth, a, stored.access, "a chat", refusedBy(tokenRefused, code))
+              if (!r.a) return out(r.why, gone(a, r, tokenRefused), res)
               renewed = true
               a = r.a
               sign(site, a, headers)
@@ -9273,7 +9298,7 @@ function makePlugin(site) {
                 return { error: `${site.name} answered the usage read with a 401 on the already-saved token too; the sign-in is kept`, signIn: "kept" }
               }
             } else {
-              const r = await reissued(site, client, getAuth, a, auth.access, "a usage read")
+              const r = await reissued(site, client, getAuth, a, auth.access, "a usage read", refusedBy(e.invalidToken, e.code))
               if (!r.a) return { error: refusedText(site, a, r.why), signIn: gone(a, r, e.invalidToken) ? "expired" : "kept" }
               a = r.a
               try {

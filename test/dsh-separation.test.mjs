@@ -689,4 +689,96 @@ describe("DSH CN / AI strict separation", () => {
       else process.env.WORKBUDDY_REQUIRE_DEVICE_TOKEN = origReqEnv
     }
   })
+
+  it("skips refresh on codeless JSON/text/empty chat 401 and refreshes on coded 401 (upstream 0.2.104)", async () => {
+    const { WorkBuddyAuthPlugin } = await import("../index.mjs")
+    const origFetch = globalThis.fetch
+    const origReqEnv = process.env.WORKBUDDY_REQUIRE_DEVICE_TOKEN
+    const origSdkEnv = process.env.WORKBUDDY_DEVICE_SDK_ENABLED
+    process.env.WORKBUDDY_REQUIRE_DEVICE_TOKEN = "0"
+    process.env.WORKBUDDY_DEVICE_SDK_ENABLED = "0"
+    try {
+      const bareShapes = [
+        { name: "codeless-json", body: JSON.stringify({ error: "unauthorized" }), type: "application/json" },
+        { name: "plain-text", body: "Unauthorized", type: "text/plain" },
+        { name: "empty-body", body: "", type: "text/plain" },
+      ]
+      for (const shape of bareShapes) {
+        let refreshCalls = 0
+        globalThis.fetch = async (url) => {
+          if (String(url).includes("/auth/token/refresh")) {
+            refreshCalls++
+            return new Response(JSON.stringify({ code: 12153, message: "refresh token revoked" }), { status: 400 })
+          }
+          return new Response(shape.body, {
+            status: 401,
+            headers: { "content-type": shape.type },
+          })
+        }
+        const plugin = await WorkBuddyAuthPlugin({ client: { auth: { set: async () => {} } } })
+        const loaded = await plugin.auth.loader(async () => ({
+          type: "oauth",
+          access: `tok-${shape.name}-access`,
+          refresh: `tok-${shape.name}-refresh`,
+          expires: Date.now() + 3600_000,
+          uid: `u-${shape.name}`,
+          accountId: `a-${shape.name}`,
+          domain: "www.workbuddy.cn",
+        }))
+        const res = await loaded.fetch("https://copilot.tencent.com/v2/chat/completions", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ model: "glm-5.4", messages: [{ role: "user", content: "hi" }] }),
+        })
+        assert.equal(res.status, 401, shape.name)
+        assert.equal(res.headers.get("X-Magpie-Sign-In"), "kept", shape.name)
+        assert.equal(refreshCalls, 0, shape.name)
+      }
+
+      // Coded JSON 401 MUST still attempt renewal
+      let codedRefreshCalls = 0
+      globalThis.fetch = async (url) => {
+        if (String(url).includes("/auth/token/refresh")) {
+          codedRefreshCalls++
+          return new Response(JSON.stringify({ code: 0, data: { accessToken: "tok-coded-new", refreshToken: "tok-coded-ref-new", expiresIn: 3600 } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          })
+        }
+        if (codedRefreshCalls === 0) {
+          return new Response(JSON.stringify({ code: 10002, msg: "token expired" }), {
+            status: 401,
+            headers: { "content-type": "application/json" },
+          })
+        }
+        return new Response(JSON.stringify({ id: "x", model: "glm-5.4", choices: [{ message: { content: "ok" } }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })
+      }
+      const plugin = await WorkBuddyAuthPlugin({ client: { auth: { set: async () => {} } } })
+      const loaded = await plugin.auth.loader(async () => ({
+        type: "oauth",
+        access: "tok-coded-access",
+        refresh: "tok-coded-refresh",
+        expires: Date.now() + 3600_000,
+        uid: "u-coded",
+        accountId: "a-coded",
+        domain: "www.workbuddy.cn",
+      }))
+      const codedRes = await loaded.fetch("https://copilot.tencent.com/v2/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "glm-5.4", messages: [{ role: "user", content: "hi" }] }),
+      })
+      assert.equal(codedRes.status, 200)
+      assert.equal(codedRefreshCalls, 1)
+    } finally {
+      globalThis.fetch = origFetch
+      if (origReqEnv === undefined) delete process.env.WORKBUDDY_REQUIRE_DEVICE_TOKEN
+      else process.env.WORKBUDDY_REQUIRE_DEVICE_TOKEN = origReqEnv
+      if (origSdkEnv === undefined) delete process.env.WORKBUDDY_DEVICE_SDK_ENABLED
+      else process.env.WORKBUDDY_DEVICE_SDK_ENABLED = origSdkEnv
+    }
+  })
 })
