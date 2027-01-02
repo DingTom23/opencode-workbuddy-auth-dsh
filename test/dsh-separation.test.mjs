@@ -781,4 +781,89 @@ describe("DSH CN / AI strict separation", () => {
       else process.env.WORKBUDDY_DEVICE_SDK_ENABLED = origSdkEnv
     }
   })
+
+  it("holds a conversation for 10 min with 451 after 2 accounts end in it (upstream 0.2.105)", async () => {
+    const { WorkBuddyAuthPlugin } = await import("../index.mjs")
+    const origFetch = globalThis.fetch
+    const origReqEnv = process.env.WORKBUDDY_REQUIRE_DEVICE_TOKEN
+    const origSdkEnv = process.env.WORKBUDDY_DEVICE_SDK_ENABLED
+    process.env.WORKBUDDY_REQUIRE_DEVICE_TOKEN = "0"
+    process.env.WORKBUDDY_DEVICE_SDK_ENABLED = "0"
+    _internal.endedIn.clear()
+    let chatCalls = 0
+    let refreshCalls = 0
+    try {
+      const plugin = await WorkBuddyAuthPlugin({ client: { auth: { set: async () => {} } } })
+      const makeLoaded = (n) =>
+        plugin.auth.loader(async () => ({
+          type: "oauth",
+          access: `tok-cas-acc-${n}`,
+          refresh: `tok-cas-ref-${n}`,
+          expires: Date.now() + 3600_000,
+          uid: `u-cas-${n}`,
+          accountId: `a-cas-${n}`,
+          domain: "www.workbuddy.cn",
+        }))
+      const ask = (loaded, session) =>
+        loaded.fetch("https://copilot.tencent.com/v2/chat/completions", {
+          method: "POST",
+          headers: { "content-type": "application/json", [_internal.SESSION]: session },
+          body: JSON.stringify({ model: "glm-5.4", messages: [{ role: "user", content: "hi" }] }),
+        })
+
+      // Accounts 1 & 2 get invalid_token + 12153 refresh token revoked
+      globalThis.fetch = async (url) => {
+        if (String(url).includes("/auth/token/refresh")) {
+          refreshCalls++
+          return new Response(JSON.stringify({ code: 12153, msg: "refresh token failed: invalid_grant: refresh token revoked" }), {
+            status: 400,
+            headers: { "content-type": "application/json" },
+          })
+        }
+        chatCalls++
+        return new Response(JSON.stringify({ code: 10002, msg: "invalid token" }), {
+          status: 401,
+          headers: { "content-type": "application/json", "www-authenticate": 'Bearer error="invalid_token"' },
+        })
+      }
+      const r1 = await ask(await makeLoaded(1), "sess-cascade-1")
+      assert.equal(r1.status, 401)
+      assert.equal(r1.headers.get("X-Magpie-Sign-In"), "expired")
+      const r2 = await ask(await makeLoaded(2), "sess-cascade-1")
+      assert.equal(r2.status, 401)
+      assert.equal(r2.headers.get("X-Magpie-Sign-In"), "expired")
+      const callsBeforeHold = chatCalls
+      const refreshesBeforeHold = refreshCalls
+
+      // Account 3 in the SAME session is held locally with 451
+      globalThis.fetch = async (url) => {
+        if (String(url).includes("/auth/token/refresh")) refreshCalls++
+        else if (String(url).includes("/chat/completions")) chatCalls++
+        return new Response(JSON.stringify({ id: "x", model: "glm-5.4", choices: [{ message: { content: "ok" } }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })
+      }
+      const l3 = await makeLoaded(3)
+      const r3Held = await ask(l3, "sess-cascade-1")
+      assert.equal(r3Held.status, 451)
+      assert.equal(r3Held.headers.get("X-Magpie-Sign-In"), "kept")
+      assert.equal((await r3Held.json()).error.code, "conversation_held")
+      assert.equal(chatCalls, callsBeforeHold)
+      assert.equal(refreshCalls, refreshesBeforeHold)
+
+      // Account 3 in a DIFFERENT session proceeds normally
+      const r3Other = await ask(l3, "sess-other-2")
+      assert.equal(r3Other.status, 200)
+      assert.equal(chatCalls, callsBeforeHold + 1)
+    } finally {
+      _internal.endedIn.clear()
+      for (const n of [1, 2]) _internal.refusedRefresh.delete(`workbuddy\ntok-cas-ref-${n}`)
+      globalThis.fetch = origFetch
+      if (origReqEnv === undefined) delete process.env.WORKBUDDY_REQUIRE_DEVICE_TOKEN
+      else process.env.WORKBUDDY_REQUIRE_DEVICE_TOKEN = origReqEnv
+      if (origSdkEnv === undefined) delete process.env.WORKBUDDY_DEVICE_SDK_ENABLED
+      else process.env.WORKBUDDY_DEVICE_SDK_ENABLED = origSdkEnv
+    }
+  })
 })
